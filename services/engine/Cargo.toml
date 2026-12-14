@@ -1,0 +1,29 @@
+[package]
+name = "hl-engine"
+description = "Strategy engine: bars → strategy → risk → execution → reconciliation (paper and live)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hl-client.workspace = true
+hl-oms.workspace = true
+hl-strategy.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+
+[lints]
+workspace = true

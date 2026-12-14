@@ -1,0 +1,531 @@
+//! Order and position book-keeping, and reconciliation against the exchange.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use hl_client::Cloid;
+use hl_client::types::exchange::ActionStatus;
+use rust_decimal::Decimal;
+use serde::Serialize;
+
+use crate::cloid::CloidGen;
+use crate::types::{AccountSnapshot, ExchangeOrder, Fill, Order, OrderIntent, OrderStatus, OrderUpdate};
+
+/// Fill ids remembered for de-duplication.
+const SEEN_TIDS: usize = 50_000;
+/// Finished orders are forgotten this long after their last update.
+const KEEP_FINISHED_MS: u64 = 10 * 60_000;
+
+#[derive(Debug)]
+pub struct Oms {
+    cloids: CloidGen,
+    orders: HashMap<Cloid, Order>,
+    oid_index: HashMap<u64, Cloid>,
+    positions: HashMap<String, Decimal>,
+    seen_tids: HashSet<u64>,
+    seen_order: VecDeque<u64>,
+    /// Exchange position seen at the previous reconcile while it disagreed with ours.
+    suspect: HashMap<String, Decimal>,
+}
+
+/// What a reconciliation found and did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ReconcileReport {
+    pub equity: Decimal,
+    /// Orders we thought were working but the exchange no longer has (now marked finished).
+    pub missing_orders: Vec<Cloid>,
+    /// Orders resting on the exchange with our cloid tag that we do not track: cancel them.
+    pub orphan_orders: Vec<ExchangeOrder>,
+    /// Orders that are not ours (manual or another engine): left alone.
+    pub foreign_orders: Vec<ExchangeOrder>,
+    /// Position disagreements seen for the first time (may be in flight): `(coin, ours, exchange)`.
+    pub suspect_positions: Vec<(String, Decimal, Decimal)>,
+    /// Disagreements that persisted and were resolved by adopting the exchange value.
+    pub adopted_positions: Vec<(String, Decimal, Decimal)>,
+}
+
+impl ReconcileReport {
+    pub fn is_clean(&self) -> bool {
+        self.missing_orders.is_empty()
+            && self.orphan_orders.is_empty()
+            && self.suspect_positions.is_empty()
+            && self.adopted_positions.is_empty()
+    }
+}
+
+impl Oms {
+    pub fn new(cloids: CloidGen) -> Self {
+        Self {
+            cloids,
+            orders: HashMap::new(),
+            oid_index: HashMap::new(),
+            positions: HashMap::new(),
+            seen_tids: HashSet::new(),
+            seen_order: VecDeque::new(),
+            suspect: HashMap::new(),
+        }
+    }
+
+    pub fn is_ours(&self, cloid: &Cloid) -> bool {
+        self.cloids.is_ours(cloid)
+    }
+
+    pub fn order(&self, cloid: &Cloid) -> Option<&Order> {
+        self.orders.get(cloid)
+    }
+
+    pub fn orders(&self) -> impl Iterator<Item = &Order> {
+        self.orders.values()
+    }
+
+    pub fn working_orders(&self, coin: &str) -> Vec<&Order> {
+        let mut v: Vec<&Order> =
+            self.orders.values().filter(|o| o.intent.coin == coin && o.status.is_working()).collect();
+        v.sort_by_key(|o| o.created_ms);
+        v
+    }
+
+    /// Position from confirmed fills.
+    pub fn position(&self, coin: &str) -> Decimal {
+        self.positions.get(coin).copied().unwrap_or_default()
+    }
+
+    pub fn positions(&self) -> &HashMap<String, Decimal> {
+        &self.positions
+    }
+
+    /// Position including fills the exchange reported but whose fill messages are still in flight.
+    pub fn effective_position(&self, coin: &str) -> Decimal {
+        self.position(coin)
+            + self.orders.values().filter(|o| o.intent.coin == coin).map(Order::signed_unconfirmed).sum::<Decimal>()
+    }
+
+    /// Signed quantity still working on the book for `coin`.
+    pub fn working_qty(&self, coin: &str) -> Decimal {
+        self.orders.values().filter(|o| o.intent.coin == coin).map(Order::signed_working).sum()
+    }
+
+    /// Take the exchange's positions as ours. Used once at startup, before any order is sent,
+    /// so a restart picks up where the previous run left off instead of trading from zero.
+    pub fn adopt_positions(&mut self, positions: &HashMap<String, Decimal>) {
+        self.positions = positions.iter().filter(|(_, q)| !q.is_zero()).map(|(c, q)| (c.clone(), *q)).collect();
+        self.suspect.clear();
+    }
+
+    /// Register a new order before sending it.
+    pub fn create(&mut self, intent: OrderIntent, now: u64) -> Order {
+        let cloid = self.cloids.next_cloid();
+        let order = Order {
+            cloid,
+            intent,
+            status: OrderStatus::PendingNew,
+            oid: None,
+            filled: Decimal::ZERO,
+            reported_filled: Decimal::ZERO,
+            created_ms: now,
+            updated_ms: now,
+            note: None,
+        };
+        self.orders.insert(cloid, order.clone());
+        order
+    }
+
+    fn set_oid(&mut self, cloid: Cloid, oid: u64) {
+        if let Some(o) = self.orders.get_mut(&cloid) {
+            o.oid = Some(oid);
+            self.oid_index.insert(oid, cloid);
+        }
+    }
+
+    /// Apply the exchange's answer to a place request.
+    pub fn on_place_result(&mut self, cloid: Cloid, status: &ActionStatus, now: u64) {
+        match status {
+            ActionStatus::Resting { oid, .. } => {
+                self.set_oid(cloid, *oid);
+                if let Some(o) = self.orders.get_mut(&cloid) {
+                    if o.status == OrderStatus::PendingNew {
+                        o.status = OrderStatus::Open;
+                    }
+                    o.updated_ms = now;
+                }
+            }
+            ActionStatus::Filled { oid, total_sz, .. } => {
+                self.set_oid(cloid, *oid);
+                if let Some(o) = self.orders.get_mut(&cloid) {
+                    o.reported_filled = o.reported_filled.max(*total_sz);
+                    // An immediate fill ends the order; an IOC remainder is cancelled by the exchange.
+                    o.status = if *total_sz >= o.intent.sz { OrderStatus::Filled } else { OrderStatus::Canceled };
+                    o.updated_ms = now;
+                }
+            }
+            ActionStatus::Error(e) => self.finish(cloid, OrderStatus::Rejected, Some(e.clone()), now),
+            other => {
+                if let Some(o) = self.orders.get_mut(&cloid) {
+                    o.note = Some(format!("unexpected place status: {other:?}"));
+                    o.updated_ms = now;
+                }
+            }
+        }
+    }
+
+    /// The request itself failed (network, timeout): the order may or may not exist.
+    /// It stays `PendingNew`; the next reconciliation settles it.
+    pub fn on_place_unknown(&mut self, cloid: Cloid, error: &str, now: u64) {
+        if let Some(o) = self.orders.get_mut(&cloid) {
+            o.note = Some(format!("place outcome unknown: {error}"));
+            o.updated_ms = now;
+        }
+    }
+
+    pub fn mark_cancel_requested(&mut self, cloid: Cloid, now: u64) {
+        if let Some(o) = self.orders.get_mut(&cloid) {
+            if o.status.is_working() {
+                o.status = OrderStatus::PendingCancel;
+                o.updated_ms = now;
+            }
+        }
+    }
+
+    /// Apply the answer to a cancel. On error (already filled / cancelled / unknown) the order
+    /// stays `PendingCancel` and the next order update or reconciliation settles it.
+    pub fn on_cancel_result(&mut self, cloid: Cloid, status: &ActionStatus, now: u64) {
+        match status {
+            ActionStatus::Success => self.finish(cloid, OrderStatus::Canceled, None, now),
+            ActionStatus::Error(e) => {
+                if let Some(o) = self.orders.get_mut(&cloid) {
+                    o.note = Some(format!("cancel error: {e}"));
+                    o.updated_ms = now;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&mut self, cloid: Cloid, status: OrderStatus, note: Option<String>, now: u64) {
+        if let Some(o) = self.orders.get_mut(&cloid) {
+            if o.status.is_working() {
+                o.status = status;
+            }
+            if note.is_some() {
+                o.note = note;
+            }
+            o.updated_ms = now;
+        }
+    }
+
+    fn lookup(&self, cloid: Option<Cloid>, oid: u64) -> Option<Cloid> {
+        cloid.filter(|c| self.orders.contains_key(c)).or_else(|| self.oid_index.get(&oid).copied())
+    }
+
+    /// Apply an order status pushed by the exchange.
+    pub fn on_order_update(&mut self, u: &OrderUpdate, now: u64) {
+        let Some(cloid) = self.lookup(u.cloid, u.oid) else { return };
+        self.set_oid(cloid, u.oid);
+        let Some(o) = self.orders.get_mut(&cloid) else { return };
+        o.reported_filled = o.reported_filled.max(u.orig_sz - u.remaining_sz);
+        o.updated_ms = now;
+        match u.status.as_str() {
+            "open" | "triggered" => {
+                if o.status == OrderStatus::PendingNew {
+                    o.status = OrderStatus::Open;
+                }
+            }
+            "filled" => o.status = OrderStatus::Filled,
+            "rejected" => o.status = OrderStatus::Rejected,
+            // canceled, marginCanceled, reduceOnlyCanceled, selfTradeCanceled, …
+            s if s.ends_with("anceled") => o.status = OrderStatus::Canceled,
+            s => o.note = Some(format!("unhandled order status: {s}")),
+        }
+    }
+
+    /// Apply a fill. Returns false for a duplicate (same trade id seen before).
+    pub fn on_fill(&mut self, f: &Fill, now: u64) -> bool {
+        if !self.seen_tids.insert(f.tid) {
+            return false;
+        }
+        self.seen_order.push_back(f.tid);
+        if self.seen_order.len() > SEEN_TIDS {
+            if let Some(old) = self.seen_order.pop_front() {
+                self.seen_tids.remove(&old);
+            }
+        }
+        *self.positions.entry(f.coin.clone()).or_default() += f.side.sign() * f.sz;
+        if let Some(cloid) = self.lookup(f.cloid, f.oid) {
+            self.set_oid(cloid, f.oid);
+            if let Some(o) = self.orders.get_mut(&cloid) {
+                o.filled += f.sz;
+                o.updated_ms = now;
+                if o.filled >= o.intent.sz && o.status.is_working() {
+                    o.status = OrderStatus::Filled;
+                }
+            }
+        }
+        true
+    }
+
+    /// Compare with the exchange and repair local state.
+    ///
+    /// `grace_ms`: a just-sent order missing from the snapshot is given this long to appear.
+    pub fn reconcile(&mut self, snap: &AccountSnapshot, now: u64, grace_ms: u64) -> ReconcileReport {
+        let mut report = ReconcileReport { equity: snap.equity, ..Default::default() };
+
+        // Orders.
+        let mut matched: HashSet<u64> = HashSet::new();
+        let by_cloid: HashMap<Cloid, &ExchangeOrder> =
+            snap.open_orders.iter().filter_map(|o| o.cloid.map(|c| (c, o))).collect();
+        let by_oid: HashMap<u64, &ExchangeOrder> = snap.open_orders.iter().map(|o| (o.oid, o)).collect();
+        let working: Vec<Cloid> = self.orders.values().filter(|o| o.status.is_working()).map(|o| o.cloid).collect();
+        for cloid in working {
+            let Some(o) = self.orders.get(&cloid) else { continue };
+            let found = by_cloid.get(&cloid).copied().or_else(|| o.oid.and_then(|oid| by_oid.get(&oid).copied()));
+            match found {
+                Some(ex) => {
+                    matched.insert(ex.oid);
+                    let oid = ex.oid;
+                    let reported = ex.orig_sz - ex.remaining_sz;
+                    self.set_oid(cloid, oid);
+                    if let Some(o) = self.orders.get_mut(&cloid) {
+                        o.reported_filled = o.reported_filled.max(reported);
+                        if o.status == OrderStatus::PendingNew {
+                            o.status = OrderStatus::Open;
+                        }
+                    }
+                }
+                None => {
+                    let young = o.status == OrderStatus::PendingNew && now.saturating_sub(o.created_ms) < grace_ms;
+                    if !young {
+                        // Gone from the book: filled or cancelled. Any fills are settled by the position check.
+                        let status = if o.status == OrderStatus::PendingCancel {
+                            OrderStatus::Canceled
+                        } else if o.filled >= o.intent.sz {
+                            OrderStatus::Filled
+                        } else {
+                            OrderStatus::Canceled
+                        };
+                        self.finish(cloid, status, Some("not on exchange at reconcile".into()), now);
+                        report.missing_orders.push(cloid);
+                    }
+                }
+            }
+        }
+        for ex in &snap.open_orders {
+            if matched.contains(&ex.oid) {
+                continue;
+            }
+            match ex.cloid {
+                Some(c) if self.is_ours(&c) => report.orphan_orders.push(ex.clone()),
+                _ => report.foreign_orders.push(ex.clone()),
+            }
+        }
+
+        // Positions.
+        let coins: HashSet<String> = self.positions.keys().chain(snap.positions.keys()).cloned().collect();
+        let mut coins: Vec<String> = coins.into_iter().collect();
+        coins.sort();
+        for coin in coins {
+            let ours = self.position(&coin);
+            let theirs = snap.positions.get(&coin).copied().unwrap_or_default();
+            if ours == theirs {
+                self.suspect.remove(&coin);
+                continue;
+            }
+            if self.suspect.get(&coin) == Some(&theirs) {
+                // Same disagreement twice in a row: not a message in flight. Trust the exchange.
+                self.positions.insert(coin.clone(), theirs);
+                for o in self.orders.values_mut().filter(|o| o.intent.coin == coin) {
+                    o.filled = o.filled.max(o.reported_filled);
+                }
+                self.suspect.remove(&coin);
+                report.adopted_positions.push((coin, ours, theirs));
+            } else {
+                self.suspect.insert(coin.clone(), theirs);
+                report.suspect_positions.push((coin, ours, theirs));
+            }
+        }
+
+        // Forget finished orders after a while.
+        let stale: Vec<Cloid> = self
+            .orders
+            .values()
+            .filter(|o| !o.status.is_working() && now.saturating_sub(o.updated_ms) > KEEP_FINISHED_MS)
+            .map(|o| o.cloid)
+            .collect();
+        for c in stale {
+            if let Some(o) = self.orders.remove(&c) {
+                if let Some(oid) = o.oid {
+                    self.oid_index.remove(&oid);
+                }
+            }
+        }
+        report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Side;
+    use hl_client::types::exchange::Tif;
+    use rust_decimal_macros::dec;
+
+    fn oms() -> Oms {
+        Oms::new(CloidGen::new("test", 1))
+    }
+
+    fn intent(side: Side, sz: Decimal) -> OrderIntent {
+        OrderIntent { coin: "BTC".into(), asset: 0, side, px: dec!(100), sz, tif: Tif::Alo, reduce_only: false }
+    }
+
+    fn fill(o: &Order, sz: Decimal, tid: u64) -> Fill {
+        Fill {
+            coin: "BTC".into(),
+            side: o.intent.side,
+            px: o.intent.px,
+            sz,
+            fee: dec!(0),
+            time: 0,
+            oid: o.oid.unwrap_or(0),
+            cloid: Some(o.cloid),
+            tid,
+            crossed: false,
+        }
+    }
+
+    #[test]
+    fn lifecycle_with_partial_fills_and_duplicates() {
+        let mut m = oms();
+        let o = m.create(intent(Side::Buy, dec!(2)), 0);
+        assert_eq!(m.working_qty("BTC"), dec!(2));
+        m.on_place_result(o.cloid, &ActionStatus::Resting { oid: 7, cloid: None }, 1);
+        let o = m.order(&o.cloid).unwrap().clone();
+        assert_eq!(o.status, OrderStatus::Open);
+
+        assert!(m.on_fill(&fill(&o, dec!(0.5), 1), 2));
+        assert!(!m.on_fill(&fill(&o, dec!(0.5), 1), 2), "duplicate tid");
+        assert_eq!(m.position("BTC"), dec!(0.5));
+        assert_eq!(m.working_qty("BTC"), dec!(1.5));
+
+        assert!(m.on_fill(&fill(&o, dec!(1.5), 2), 3));
+        assert_eq!(m.order(&o.cloid).unwrap().status, OrderStatus::Filled);
+        assert_eq!(m.working_qty("BTC"), dec!(0));
+        assert_eq!(m.position("BTC"), dec!(2));
+    }
+
+    #[test]
+    fn reported_fill_counts_before_fill_message_arrives() {
+        let mut m = oms();
+        let o = m.create(intent(Side::Sell, dec!(1)), 0);
+        m.on_place_result(
+            o.cloid,
+            &ActionStatus::Filled { oid: 9, total_sz: dec!(1), avg_px: dec!(100), cloid: None },
+            1,
+        );
+        // No fill message yet: confirmed position unchanged, effective position already −1.
+        assert_eq!(m.position("BTC"), dec!(0));
+        assert_eq!(m.effective_position("BTC"), dec!(-1));
+        assert_eq!(m.working_qty("BTC"), dec!(0));
+        let o = m.order(&o.cloid).unwrap().clone();
+        m.on_fill(&fill(&o, dec!(1), 5), 2);
+        assert_eq!(m.position("BTC"), dec!(-1));
+        assert_eq!(m.effective_position("BTC"), dec!(-1), "not double counted");
+    }
+
+    #[test]
+    fn rejected_and_cancelled_orders_stop_working() {
+        let mut m = oms();
+        let a = m.create(intent(Side::Buy, dec!(1)), 0);
+        m.on_place_result(a.cloid, &ActionStatus::Error("Post only order would have immediately matched".into()), 1);
+        assert_eq!(m.order(&a.cloid).unwrap().status, OrderStatus::Rejected);
+
+        let b = m.create(intent(Side::Buy, dec!(1)), 0);
+        m.on_place_result(b.cloid, &ActionStatus::Resting { oid: 3, cloid: None }, 1);
+        m.mark_cancel_requested(b.cloid, 2);
+        assert_eq!(m.working_qty("BTC"), dec!(1), "still working until confirmed");
+        m.on_cancel_result(b.cloid, &ActionStatus::Success, 3);
+        assert_eq!(m.working_qty("BTC"), dec!(0));
+    }
+
+    #[test]
+    fn order_updates_by_oid() {
+        let mut m = oms();
+        let o = m.create(intent(Side::Buy, dec!(3)), 0);
+        m.on_place_result(o.cloid, &ActionStatus::Resting { oid: 42, cloid: None }, 1);
+        let upd = |status: &str, remaining: Decimal| OrderUpdate {
+            coin: "BTC".into(),
+            oid: 42,
+            cloid: None,
+            status: status.into(),
+            orig_sz: dec!(3),
+            remaining_sz: remaining,
+            time: 0,
+        };
+        m.on_order_update(&upd("open", dec!(2)), 2);
+        assert_eq!(m.working_qty("BTC"), dec!(2));
+        m.on_order_update(&upd("marginCanceled", dec!(2)), 3);
+        assert_eq!(m.order(&o.cloid).unwrap().status, OrderStatus::Canceled);
+    }
+
+    fn snap(positions: &[(&str, Decimal)], orders: Vec<ExchangeOrder>) -> AccountSnapshot {
+        AccountSnapshot {
+            time: 0,
+            equity: dec!(1000),
+            positions: positions.iter().map(|(c, q)| (c.to_string(), *q)).collect(),
+            open_orders: orders,
+        }
+    }
+
+    #[test]
+    fn reconcile_orders_orphans_and_foreign() {
+        let mut m = oms();
+        let resting = m.create(intent(Side::Buy, dec!(1)), 0);
+        m.on_place_result(resting.cloid, &ActionStatus::Resting { oid: 1, cloid: None }, 0);
+        let gone = m.create(intent(Side::Buy, dec!(1)), 0);
+        m.on_place_result(gone.cloid, &ActionStatus::Resting { oid: 2, cloid: None }, 0);
+        let young = m.create(intent(Side::Buy, dec!(1)), 9_000);
+
+        let ex = |oid: u64, cloid: Option<Cloid>| ExchangeOrder {
+            coin: "BTC".into(),
+            side: Side::Buy,
+            px: dec!(100),
+            remaining_sz: dec!(1),
+            orig_sz: dec!(1),
+            oid,
+            cloid,
+        };
+        // An order of ours from before a restart, and a manual order.
+        let mut previous_run = CloidGen::new("test", 0);
+        let orphan = previous_run.next_cloid();
+        let manual = CloidGen::new("someone-else", 0).next_cloid();
+        let r = m.reconcile(
+            &snap(&[], vec![ex(1, None), ex(5, Some(orphan)), ex(6, Some(manual)), ex(7, None)]),
+            10_000,
+            5_000,
+        );
+
+        assert_eq!(r.missing_orders, vec![gone.cloid]);
+        assert_eq!(m.order(&gone.cloid).unwrap().status, OrderStatus::Canceled);
+        assert_eq!(m.order(&resting.cloid).unwrap().status, OrderStatus::Open);
+        assert_eq!(m.order(&young.cloid).unwrap().status, OrderStatus::PendingNew, "within grace");
+        assert_eq!(r.orphan_orders.iter().map(|o| o.oid).collect::<Vec<_>>(), vec![5]);
+        assert_eq!(r.foreign_orders.iter().map(|o| o.oid).collect::<Vec<_>>(), vec![6, 7]);
+    }
+
+    #[test]
+    fn position_mismatch_adopted_only_when_it_persists() {
+        let mut m = oms();
+        let r1 = m.reconcile(&snap(&[("BTC", dec!(0.3))], vec![]), 0, 0);
+        assert_eq!(r1.suspect_positions, vec![("BTC".to_string(), dec!(0), dec!(0.3))]);
+        assert_eq!(m.position("BTC"), dec!(0));
+
+        let r2 = m.reconcile(&snap(&[("BTC", dec!(0.3))], vec![]), 1, 0);
+        assert_eq!(r2.adopted_positions, vec![("BTC".to_string(), dec!(0), dec!(0.3))]);
+        assert_eq!(m.position("BTC"), dec!(0.3));
+        assert!(m.reconcile(&snap(&[("BTC", dec!(0.3))], vec![]), 2, 0).is_clean());
+
+        // A transient difference that resolves before the next round is never adopted.
+        let mut m = oms();
+        m.reconcile(&snap(&[("ETH", dec!(1))], vec![]), 0, 0);
+        let r = m.reconcile(&snap(&[], vec![]), 1, 0);
+        assert!(r.adopted_positions.is_empty());
+        assert_eq!(m.position("ETH"), dec!(0));
+    }
+}

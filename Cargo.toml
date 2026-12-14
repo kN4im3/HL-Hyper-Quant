@@ -11,6 +11,8 @@ publish = false
 
 [workspace.dependencies]
 hl-client = { path = "crates/hl-client" }
+hl-strategy = { path = "crates/strategy" }
+hl-oms = { path = "crates/oms" }
 
 anyhow = "1"
 base64 = "0.22"

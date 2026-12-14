@@ -1,0 +1,287 @@
+//! End-to-end: bars → Donchian signal → target → post-only order → simulated fill →
+//! reconcile, then exit, kill switch and passive-timeout crossing. Driven step by step with
+//! the simulator, exactly as the live loop drives the real exchange.
+#![allow(clippy::unwrap_used)]
+
+use hl_client::{AssetInfo, AssetKind};
+use hl_engine::audit::Audit;
+use hl_engine::config::Config;
+use hl_engine::engine::Engine;
+use hl_oms::exchange::ExchangeApi;
+use hl_oms::sim::{SimConfig, SimExchange};
+use hl_oms::{OrderStatus, Quote};
+use hl_strategy::Bar;
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+const H: u64 = 3_600_000;
+const T0: u64 = 1_700_000_000_000 / H * H;
+
+const CONFIG: &str = r#"
+name = "test"
+network = "mainnet"
+mode = "paper"
+kill_policy = "flatten"
+
+[[markets]]
+coin = "BTC"
+interval = "1h"
+notional = 1000
+
+[strategy]
+kind = "donchian"
+entry_period = 5
+exit_period = 3
+
+[risk]
+max_order_notional = 1500
+max_position_notional = 1500
+max_gross_notional = 2000
+max_daily_loss_pct = 3
+max_drawdown_pct = 10
+
+[exec]
+passive_timeout_ms = 60000
+"#;
+
+struct Harness {
+    engine: Engine<SimExchange>,
+    events: UnboundedReceiver<hl_oms::exchange::ExchangeEvent>,
+    now: u64,
+    last_quote: Option<(Decimal, Decimal)>,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let cfg: Config = toml::from_str(CONFIG).unwrap();
+        cfg.validate().unwrap();
+        let (sim, events) = SimExchange::new(SimConfig {
+            initial_equity: dec!(10000),
+            maker_fee: dec!(0.00015),
+            taker_fee: dec!(0.00045),
+        });
+        let asset = AssetInfo {
+            coin: "BTC".into(),
+            asset: 0,
+            sz_decimals: 5,
+            max_leverage: 40,
+            only_isolated: false,
+            is_delisted: false,
+            kind: AssetKind::Perp { dex: String::new() },
+        };
+        let engine = Engine::new(&cfg, sim, vec![(cfg.markets[0].clone(), asset)], Audit::null(), T0);
+        Self { engine, events, now: T0, last_quote: None }
+    }
+
+    fn bar(&mut self, i: u64, close: Decimal) {
+        let open_time = T0 + i * H;
+        let bar = Bar {
+            open_time,
+            close_time: open_time + H - 1,
+            open: close,
+            high: close + dec!(1),
+            low: close - dec!(1),
+            close,
+            volume: dec!(1),
+        };
+        self.now = self.now.max(open_time + H + 3_000);
+        // The live feed keeps streaming while time passes: refresh the quote's timestamp.
+        if let Some((bid, ask)) = self.last_quote {
+            self.quote(bid, ask);
+        }
+        assert!(self.engine.on_bar("BTC", &bar, self.now));
+    }
+
+    fn quote(&mut self, bid: Decimal, ask: Decimal) {
+        self.last_quote = Some((bid, ask));
+        self.engine.on_quote("BTC", Quote { bid, ask, recv_ms: self.now }, self.now);
+        self.drain();
+    }
+
+    fn drain(&mut self) {
+        while let Ok(ev) = self.events.try_recv() {
+            self.engine.on_event(ev, self.now);
+        }
+    }
+
+    async fn tick(&mut self, advance_ms: u64) {
+        self.now += advance_ms;
+        self.engine.tick(self.now).await;
+        self.drain();
+    }
+
+    fn position(&self) -> Decimal {
+        self.engine.oms.position("BTC")
+    }
+
+    fn working(&self) -> Vec<(hl_oms::Side, Decimal, Decimal, OrderStatus)> {
+        self.engine
+            .oms
+            .working_orders("BTC")
+            .iter()
+            .map(|o| (o.intent.side, o.intent.px, o.intent.sz, o.status))
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn breakout_entry_fill_reconcile_and_exit() {
+    let mut h = Harness::new();
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.quote(dec!(99.9), dec!(100.1));
+    h.engine.start(h.now).await.unwrap();
+    h.tick(1000).await;
+    assert!(h.working().is_empty(), "flat signal: nothing to do");
+
+    // Breakout above the 5-bar high (101) → long $1000 at ~110 → 9.0909 BTC (5 dp).
+    h.quote(dec!(109.9), dec!(110.1));
+    h.bar(6, dec!(110));
+    assert_eq!(h.engine.markets[0].exposure, dec!(1));
+    assert_eq!(h.engine.exec.target("BTC"), Some(dec!(9.09090)));
+
+    h.tick(1000).await;
+    assert_eq!(h.working(), [(hl_oms::Side::Buy, dec!(109.9), dec!(9.0909), OrderStatus::Open)]);
+
+    // Market trades through our bid → maker fill.
+    h.quote(dec!(109.5), dec!(109.8));
+    assert_eq!(h.position(), dec!(9.0909));
+    assert!(h.working().is_empty());
+    h.tick(1000).await;
+    assert!(h.working().is_empty(), "at target: no more orders");
+
+    h.engine.reconcile(h.now).await;
+    let snap = h.engine.venue.snapshot().await.unwrap();
+    assert_eq!(snap.positions["BTC"], dec!(9.0909));
+
+    // Close drops below the 3-bar exit low → flat; reduce-only sell at the ask.
+    for (i, c) in [(7, dec!(108)), (8, dec!(109)), (9, dec!(108))] {
+        h.bar(i, c);
+    }
+    // 104 is below the 3-bar exit low (107) but above the 5-bar entry low (99): exit, no reversal.
+    h.bar(10, dec!(104));
+    assert_eq!(h.engine.markets[0].exposure, dec!(0));
+    h.quote(dec!(103.9), dec!(104.1));
+    h.tick(1000).await;
+    let w = h.engine.oms.working_orders("BTC");
+    assert_eq!(w.len(), 1);
+    assert!(w[0].intent.reduce_only && w[0].intent.px == dec!(104.1));
+    h.quote(dec!(104.2), dec!(104.4));
+    assert_eq!(h.position(), dec!(0));
+
+    let stats = h.engine.venue.stats();
+    assert_eq!(stats.fills, 2);
+    // Bought 9.0909 @ 109.9, sold @ 104.1: lost 52.73 plus 0.29 maker fees.
+    assert_eq!(stats.equity.round_dp(2), dec!(9946.98));
+}
+
+#[tokio::test]
+async fn out_of_order_quotes_are_dropped() {
+    let mut h = Harness::new();
+    h.engine.on_quote("BTC", Quote { bid: dec!(100), ask: dec!(101), recv_ms: h.now }, 2_000);
+    // A queued WebSocket quote from before the REST snapshot arrives late: ignored.
+    h.engine.on_quote("BTC", Quote { bid: dec!(105), ask: dec!(106), recv_ms: h.now + 5 }, 1_000);
+    assert_eq!(h.engine.markets[0].quote.unwrap().bid, dec!(100));
+    h.engine.on_quote("BTC", Quote { bid: dec!(102), ask: dec!(103), recv_ms: h.now + 10 }, 2_500);
+    assert_eq!(h.engine.markets[0].quote.unwrap().bid, dec!(102));
+}
+
+#[tokio::test]
+async fn crosses_with_ioc_after_passive_timeout() {
+    let mut h = Harness::new();
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.quote(dec!(109.9), dec!(110.1));
+    h.engine.start(h.now).await.unwrap();
+    h.bar(6, dec!(110));
+    h.tick(1000).await;
+    assert_eq!(h.working().len(), 1);
+    // Market drifts up and never comes back to our bid.
+    for _ in 0..70 {
+        h.quote(dec!(110.4), dec!(110.6));
+        h.tick(1000).await;
+    }
+    assert_eq!(h.position(), dec!(9.0909), "crossed with an IOC after the passive timeout");
+    assert!(h.working().is_empty());
+    let fills = h.engine.venue.stats();
+    assert!(fills.fees > dec!(0.4), "taker fee charged: {}", fills.fees);
+}
+
+#[tokio::test]
+async fn kill_switch_flattens_and_blocks_new_risk() {
+    let mut h = Harness::new();
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.quote(dec!(109.9), dec!(110.1));
+    h.engine.start(h.now).await.unwrap();
+    h.bar(6, dec!(110));
+    h.tick(1000).await;
+    h.quote(dec!(109.5), dec!(109.8));
+    assert_eq!(h.position(), dec!(9.0909));
+    h.engine.reconcile(h.now).await;
+
+    // Crash: 9.09 BTC × −40 ≈ −$364 = −3.6% of equity in a day → kill.
+    h.quote(dec!(69.9), dec!(70.1));
+    h.engine.reconcile(h.now).await;
+    assert!(h.engine.risk.killed().is_some());
+    assert_eq!(h.engine.exec.target("BTC"), Some(dec!(0)));
+
+    h.tick(1000).await;
+    // New signals are ignored while killed.
+    h.engine.on_bar(
+        "BTC",
+        &Bar {
+            open_time: T0 + 7 * H,
+            close_time: T0 + 8 * H - 1,
+            open: dec!(70),
+            high: dec!(201),
+            low: dec!(70),
+            close: dec!(200),
+            volume: dec!(1),
+        },
+        h.now,
+    );
+    assert_eq!(h.engine.exec.target("BTC"), Some(dec!(0)));
+    let w = h.engine.oms.working_orders("BTC");
+    assert!(
+        w.len() == 1 && w[0].intent.reduce_only,
+        "flatten order is reduce-only: {w:?} {:?}",
+        h.engine.oms.orders().collect::<Vec<_>>()
+    );
+    h.quote(dec!(70.2), dec!(70.4));
+    assert_eq!(h.position(), dec!(0));
+}
+
+#[tokio::test]
+async fn restart_adopts_positions_and_cancels_own_leftovers() {
+    let mut h = Harness::new();
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.quote(dec!(109.9), dec!(110.1));
+    h.engine.start(h.now).await.unwrap();
+    h.bar(6, dec!(110));
+    h.tick(1000).await;
+    h.quote(dec!(109.5), dec!(109.8));
+    assert_eq!(h.position(), dec!(9.0909));
+    // Leave an order of ours resting, then "crash" (drop the engine, keep the exchange).
+    h.bar(7, dec!(111));
+    h.engine.markets[0].exposure = dec!(0);
+    h.engine.exec.set_target("BTC", dec!(0), h.now);
+    h.tick(2000).await;
+    assert_eq!(h.engine.venue.snapshot().await.unwrap().open_orders.len(), 1);
+
+    let Harness { engine, events, now, .. } = h;
+    let sim = engine.venue;
+    let cfg: Config = toml::from_str(CONFIG).unwrap();
+    let asset = engine.markets[0].asset.clone();
+    let mut engine2 = Engine::new(&cfg, sim, vec![(cfg.markets[0].clone(), asset)], Audit::null(), now + 5_000);
+    engine2.start(now + 5_000).await.unwrap();
+    assert_eq!(engine2.oms.position("BTC"), dec!(9.0909), "position adopted from the exchange");
+    assert!(engine2.venue.snapshot().await.unwrap().open_orders.is_empty(), "own leftover order cancelled");
+    drop(events);
+}

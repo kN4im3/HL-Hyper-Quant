@@ -4,7 +4,7 @@
 
 - 设计方案：[docs/DESIGN.md](docs/DESIGN.md)
 
-## 当前进度：P0 基础设施
+## 当前进度
 
 | 模块 | 状态 |
 |---|---|
@@ -13,6 +13,10 @@
 | `crates/hl-cli`：`hl` 命令行（市场扫描、盘口、行情流、账户、测试网下单/撤单） | ✅ |
 | 主网只读接口、WebSocket、测试网签名（交易所恢复出的签名地址与私钥一致）实测通过 | ✅ |
 | `services/recorder`：行情录制 → ClickHouse（成交、盘口、BBO、标记/预言机/资金费/OI）| ✅ 见 [services/recorder/README.md](services/recorder/README.md) |
+| **P1** `crates/strategy`：策略接口 + 唐奇安通道 + 回测器（含手续费、滑点、资金费） | ✅ |
+| **P1** `crates/oms`：订单状态机、持仓、对账、风控、执行器（post-only → 超时 IOC）、模拟撮合 | ✅ |
+| **P1** `services/engine`：paper / live 引擎、死人开关、熔断、审计日志、回测命令 | ✅ 见 [services/engine/README.md](services/engine/README.md) |
+| 主网行情 paper 实跑（BTC + xyz:NVDA，全链路、对账无差异） | ✅ |
 | 测试网完整下单流程（需要你的测试网账户） | ⏳ |
 
 ## 快速开始
@@ -75,6 +79,16 @@ cp services/recorder/recorder.example.toml recorder.toml && CLICKHOUSE_PASSWORD=
 
 详见 [services/recorder/README.md](services/recorder/README.md)。
 
+### 策略引擎（P1）
+
+```bash
+cp services/engine/engine.example.toml engine.toml
+cargo run --release -p hl-engine -- backtest --coin BTC --interval 4h --days 365   # 回测
+cargo run --release -p hl-engine -- run -c engine.toml                             # paper：真实行情 + 模拟成交
+```
+
+live 模式、熔断、审计日志等见 [services/engine/README.md](services/engine/README.md)。
+
 ### 网络与代理
 
 - `HTTPS_PROXY` / `NO_PROXY` 对 REST 和 WebSocket 都生效（WebSocket 通过 HTTP CONNECT 隧道）。
@@ -106,8 +120,11 @@ crates/
     src/wire.rs      价格 5 位有效数字 + 小数位上限、数量 szDecimals 取整
     tests/           Python SDK 对拍、WebSocket 断线重连
   hl-cli/      `hl` 命令行工具
+  strategy/    策略（纯逻辑，无 IO）与回测器
+  oms/         订单管理、风控、执行、对账、模拟撮合
 services/
   recorder/    行情录制服务（hl-recorder）→ ClickHouse
+  engine/      策略引擎（hl-engine）：paper / live / backtest
 deploy/        docker-compose（ClickHouse）
 tools/         签名向量生成脚本
 docs/          设计文档
