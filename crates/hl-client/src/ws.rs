@@ -8,13 +8,16 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_config, connect_async};
 
 use crate::error::{Error, Result};
 use crate::network::Network;
+use crate::proxy::HttpProxy;
 pub use crate::types::ws::*;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +42,8 @@ pub struct WsConfig {
     /// Capacity of the event channel. When the consumer falls behind, reading from the
     /// socket pauses (back-pressure) rather than dropping messages.
     pub event_buffer: usize,
+    /// HTTP CONNECT proxy. [`WsConfig::with_url`] fills it from `HTTPS_PROXY` / `NO_PROXY`.
+    pub proxy: Option<HttpProxy>,
 }
 
 impl WsConfig {
@@ -47,6 +52,11 @@ impl WsConfig {
     }
 
     pub fn with_url(url: &str) -> Self {
+        let proxy = url
+            .into_client_request()
+            .ok()
+            .and_then(|r| r.uri().host().map(str::to_owned))
+            .and_then(|host| HttpProxy::from_env(&host));
         Self {
             url: url.to_owned(),
             ping_interval: Duration::from_secs(30),
@@ -54,6 +64,7 @@ impl WsConfig {
             min_backoff: Duration::from_millis(500),
             max_backoff: Duration::from_secs(30),
             event_buffer: 10_000,
+            proxy,
         }
     }
 }
@@ -151,8 +162,8 @@ async fn session(
     cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
     ev_tx: &mpsc::Sender<WsEvent>,
 ) -> Exit {
-    let stream = match connect_async(cfg.url.as_str()).await {
-        Ok((stream, _)) => stream,
+    let stream = match open(cfg).await {
+        Ok(stream) => stream,
         Err(e) => return Exit::Reconnect(format!("connect failed: {e}")),
     };
     let (mut write, mut read) = stream.split();
@@ -229,6 +240,18 @@ async fn session(
             }
         }
     }
+}
+
+async fn open(cfg: &WsConfig) -> std::result::Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+    let Some(proxy) = &cfg.proxy else {
+        return connect_async(cfg.url.as_str()).await.map(|(s, _)| s).map_err(|e| e.to_string());
+    };
+    let request = cfg.url.as_str().into_client_request().map_err(|e| e.to_string())?;
+    let uri = request.uri();
+    let host = uri.host().ok_or("websocket url has no host")?;
+    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
+    let tunnel = proxy.connect(&format!("{host}:{port}")).await.map_err(|e| e.to_string())?;
+    client_async_tls_with_config(request, tunnel, None, None).await.map(|(s, _)| s).map_err(|e| e.to_string())
 }
 
 fn sub_msg(method: &str, sub: &Subscription) -> Message {

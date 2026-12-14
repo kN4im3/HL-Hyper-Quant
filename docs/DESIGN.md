@@ -266,7 +266,7 @@ HL-Hyper-Quant/
 
 | 阶段 | 时间（参考） | 交付物 |
 |---|---|---|
-| P0 基础设施 | 第 1–3 周 | `hl-client`（签名与 Python SDK 对拍通过）、行情服务、recorder + ClickHouse、测试网下单打通 |
+| P0 基础设施 | 第 1–3 周 | `hl-client`（签名与 Python SDK 对拍通过）、行情服务、recorder + ClickHouse、测试网下单打通（**已完成：client / CLI / recorder；待完成：用真实测试网账户跑通下单**） |
 | P1 交易核心 | 第 4–7 周 | OMS 状态机、风控、对账、Prometheus 指标、Telegram 告警；策略 A（加密资金费套利）上测试网 |
 | P2 首次实盘 | 第 8–10 周 | 策略 A 小资金实盘；管理后台 + 前端看板（持仓、PnL、订单、Kill Switch） |
 | P3 美股方向 | 第 11–16 周 | 公允价服务（美股行情 + 期货）、事件驱动回测器、策略 B 回测 → 测试网 → 实盘 |

@@ -1,0 +1,39 @@
+# hl-recorder configuration. Copy to recorder.toml and adjust.
+# Coin selection happens at start-up; restart (e.g. daily) to pick up new listings.
+
+network = "mainnet"
+
+[clickhouse]
+url = "http://127.0.0.1:8123"
+database = "hl"
+user = "default"
+# password: set CLICKHOUSE_PASSWORD in the environment instead of here.
+batch_rows = 5000          # insert when this many rows are buffered per table
+flush_interval_ms = 1000   # or at least this often
+max_buffer_rows = 2000000  # per table, while ClickHouse is unreachable; oldest dropped beyond this
+
+# channels: trades | book (l2Book, full depth) | bbo (best bid/offer, highest update rate) | ctx (mark/oracle/funding/OI)
+# Check the book update rate from your server with `hl watch BTC --channel book`: from a shared
+# IP the exchange has been seen pushing l2Book only every ~18 s while bbo arrived several times a second.
+
+# Default DEX: majors plus the most traded perps.
+[[markets]]
+dex = ""
+coins = ["BTC", "ETH", "SOL", "HYPE"]
+top_by_volume = 20
+channels = ["trades", "book", "bbo", "ctx"]
+
+# trade.xyz (HIP-3): US stocks, indices, commodities. Bare names get the "xyz:" prefix.
+[[markets]]
+dex = "xyz"
+coins = ["XYZ100", "SP500", "NVDA", "TSLA", "AAPL", "MSFT", "GOOGL", "META", "AMZN"]
+top_by_volume = 40
+channels = ["trades", "book", "bbo", "ctx"]
+
+[poll]
+interval_secs = 10   # metaAndAssetCtxs snapshot of EVERY market on the DEXs below; 0 disables
+# dexs = ["", "xyz"] # default: the DEXs in [[markets]]
+
+[ws]
+subscriptions_per_connection = 100
+book_depth = 20

@@ -16,6 +16,7 @@ pub mod info;
 pub mod network;
 pub mod nonce;
 pub mod primitives;
+pub mod proxy;
 pub mod signing;
 pub mod types;
 pub mod universe;

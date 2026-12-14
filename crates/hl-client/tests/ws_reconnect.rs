@@ -53,6 +53,7 @@ async fn resubscribes_after_server_disconnect() {
     });
 
     let mut cfg = WsConfig::with_url(&url);
+    cfg.proxy = None;
     cfg.min_backoff = Duration::from_millis(10);
     let (client, mut events) = WsClient::connect_with(cfg);
     client.subscribe(Subscription::l2_book("BTC")).unwrap();
@@ -78,4 +79,60 @@ async fn resubscribes_after_server_disconnect() {
     let received = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
     let expected = json!({"method": "subscribe", "subscription": {"type": "l2Book", "coin": "BTC"}});
     assert_eq!(received, vec![expected.clone(), expected]);
+}
+
+/// Minimal CONNECT proxy: reads the request head, answers 200, then pipes bytes both ways.
+/// Returns the request line it received.
+async fn run_connect_proxy(listener: TcpListener) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut client, _) = listener.accept().await.unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        client.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    let request_line = head.lines().next().unwrap().to_owned();
+    let target = request_line.split_whitespace().nth(1).unwrap().to_owned();
+    let mut upstream = tokio::net::TcpStream::connect(&target).await.unwrap();
+    client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await.unwrap();
+    tokio::spawn(async move {
+        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    });
+    request_line
+}
+
+#[tokio::test]
+async fn connects_through_http_connect_proxy() {
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (tcp, _) = ws_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if msg.is_text() {
+                ws.send(Message::text(book_msg(7))).await.unwrap();
+            }
+        }
+    });
+    let proxy = tokio::spawn(run_connect_proxy(proxy_listener));
+
+    let mut cfg = WsConfig::with_url(&format!("ws://{ws_addr}"));
+    cfg.proxy = Some(hl_client::proxy::HttpProxy { host_port: proxy_addr.to_string(), authorization: None });
+    let (client, mut events) = WsClient::connect_with(cfg);
+    client.subscribe(Subscription::l2_book("BTC")).unwrap();
+
+    loop {
+        if let WsEvent::Message(WsMessage::L2Book(b)) = next_event(&mut events).await {
+            assert_eq!(b.time, 7);
+            break;
+        }
+    }
+    let request_line = timeout(Duration::from_secs(5), proxy).await.unwrap().unwrap();
+    assert_eq!(request_line, format!("CONNECT {ws_addr} HTTP/1.1"));
+    client.shutdown();
 }

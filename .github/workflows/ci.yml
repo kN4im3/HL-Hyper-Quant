@@ -10,6 +10,21 @@ env:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    # Real ClickHouse for the recorder's integration tests (no Hyperliquid access is needed).
+    services:
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_PASSWORD: ci
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "clickhouse-client --password ci -q 'SELECT 1'"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      HL_TEST_CLICKHOUSE_URL: http://127.0.0.1:8123
+      HL_TEST_CLICKHOUSE_PASSWORD: ci
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
