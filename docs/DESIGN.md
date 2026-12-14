@@ -22,10 +22,10 @@
 | API 钱包（Agent Wallet） | 主钱包授权的子密钥，**能交易不能提币** | 生产环境只把 Agent 私钥放到服务器，主私钥离线 |
 | 子账户（Sub-account） | 同一主账户下可开多个子账户 | **一个策略一个子账户**，保证金和风险隔离、PnL 归因清晰 |
 | 订单类型 | Limit（GTC / IOC / **ALO=Post-only**）、触发单（TP/SL）、reduce-only、批量下单/撤单、`cloid` 客户端订单号、`modify` | OMS 以 `cloid` 为主键做幂等 |
-| Dead-man switch | `scheduleCancel`：到点未续期则全撤 | 进程挂掉时自动撤单，必须启用 |
+| Dead-man switch | `scheduleCancel`：到点未续期则全撤；时间至少在 5 秒后，**每天最多触发 10 次**（UTC 0 点重置） | 进程挂掉时自动撤单，必须启用；引擎持续把截止时间往后推，真正触发说明出了故障，需要告警 |
 | 限频 | IP 维度权重限制 + **地址维度按累计成交额放开**的请求额度 | 做市/高频需要预算请求数；批量接口优先 |
 | 资金费 | **每小时**结算 | 资金费套利、持仓成本计算都按小时 |
-| HIP-3 | 第三方 builder 部署的永续 DEX。资产名带前缀，如 `xyz:NVDA`；`meta` / `metaAndAssetCtxs` 需带 `dex` 参数；asset id = `100000 + perp_dex_index*10000 + index_in_meta` | 资产元数据模块需同时支持主站 DEX 与 HIP-3 DEX |
+| HIP-3 | 第三方 builder 部署的永续 DEX。资产名带前缀，如 `xyz:NVDA`；`meta` / `metaAndAssetCtxs` / `clearinghouseState` 需带 `dex` 参数（每个 HIP-3 DEX 有独立的保证金账户）；asset id = `100000 + perp_dex_index*10000 + index_in_meta`（`perp_dex_index` 为 `perpDexs` 列表中的位置，0 是主站，所以第一个 HIP-3 DEX 从 110000 开始） | 资产元数据模块需同时支持主站 DEX 与 HIP-3 DEX |
 | HIP-3 价格 | 由 deployer 的预言机给出；美股休市时价格由预言机/内部机制决定（机制各 DEX 不同，且仍较新） | **核心 alpha 来源，也是核心风险来源** |
 | HIP-3 费率 | 一般约为主站永续的 2 倍（taker 约 7–9 bps 量级），部分市场处于 Growth Mode 时费率大幅降低 | 策略可行性必须按**实际费率**回测；做市优先选 Growth Mode 市场 |
 | 机房 | 官方 API 节点在东京，社区普遍选 AWS `ap-northeast-1` | 交易引擎部署东京 |
