@@ -294,6 +294,12 @@ impl ExchangeApi for SimExchange {
                 })
                 .collect(),
             as_of: HashMap::new(),
+            marks: st
+                .positions
+                .iter()
+                .filter(|(_, q)| !q.is_zero())
+                .filter_map(|(c, _)| Some((c.clone(), st.quotes.get(c)?.mid())))
+                .collect(),
         })
     }
 }

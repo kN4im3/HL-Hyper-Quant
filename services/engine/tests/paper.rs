@@ -491,3 +491,75 @@ async fn start_cancels_own_leftovers_in_markets_no_longer_configured() {
     let left: Vec<_> = h.engine.venue.snapshot().await.unwrap().open_orders.into_iter().map(|o| o.cloid).collect();
     assert_eq!(left, [Some(manual)], "ours cancelled, manual order left alone");
 }
+
+/// The simulator, optionally without the position marks in its snapshots (as if the exchange
+/// could not value a position).
+struct Marks {
+    sim: SimExchange,
+    keep: bool,
+}
+
+impl ExchangeApi for Marks {
+    async fn place(
+        &self,
+        orders: &[(hl_client::Cloid, hl_oms::OrderIntent)],
+    ) -> hl_client::Result<Vec<hl_client::types::exchange::ActionStatus>> {
+        self.sim.place(orders).await
+    }
+    async fn cancel(
+        &self,
+        cancels: &[(u32, hl_client::Cloid)],
+    ) -> hl_client::Result<Vec<hl_client::types::exchange::ActionStatus>> {
+        self.sim.cancel(cancels).await
+    }
+    async fn schedule_cancel(&self, at_ms: Option<u64>) -> hl_client::Result<()> {
+        self.sim.schedule_cancel(at_ms).await
+    }
+    async fn snapshot(&self) -> hl_client::Result<hl_oms::AccountSnapshot> {
+        let mut snap = self.sim.snapshot().await?;
+        if !self.keep {
+            snap.marks.clear();
+        }
+        Ok(snap)
+    }
+}
+
+impl hl_engine::engine::Venue for Marks {
+    fn on_quote(&self, coin: &str, quote: Quote, exch_time: u64) {
+        self.sim.on_quote(coin, quote, exch_time);
+    }
+    fn on_time(&self, now: u64) {
+        self.sim.set_time(now);
+    }
+}
+
+/// Hold `eth` ETH bought by hand (ETH is not configured), then let a BTC breakout ask for a
+/// $1000 long under a $2000 gross limit. Returns whether the BTC order went out.
+async fn breakout_with_manual_eth(eth: Decimal, keep_marks: bool) -> bool {
+    let sim = sim();
+    sim.on_quote("ETH", Quote { bid: dec!(100), ask: dec!(100.1), recv_ms: 0 }, 0);
+    let manual = hl_oms::OrderIntent {
+        coin: "ETH".into(),
+        asset: 1,
+        side: hl_oms::Side::Buy,
+        px: dec!(101),
+        sz: eth,
+        tif: hl_client::types::exchange::Tif::Ioc,
+        reduce_only: false,
+    };
+    sim.place(&[(hl_oms::CloidGen::new("manual", 1).next_cloid(), manual)]).await.unwrap();
+    assert_eq!(sim.snapshot().await.unwrap().positions["ETH"], eth);
+
+    let mut e = engine_with(Marks { sim, keep: keep_marks });
+    let mut now = 0;
+    resting_order(&mut e, &mut now).await;
+    assert_eq!(e.oms.position("ETH"), eth, "manual position adopted");
+    !e.oms.working_orders("BTC").is_empty()
+}
+
+#[tokio::test]
+async fn gross_limit_counts_positions_outside_the_configured_markets() {
+    assert!(breakout_with_manual_eth(dec!(1), true).await, "$100 ETH + $1000 BTC fits under $2000");
+    assert!(!breakout_with_manual_eth(dec!(15), true).await, "$1500 ETH + $1000 BTC does not");
+    assert!(!breakout_with_manual_eth(dec!(1), false).await, "an ETH position that cannot be valued blocks new risk");
+}

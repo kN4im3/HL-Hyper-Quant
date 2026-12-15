@@ -200,6 +200,10 @@ pub struct AccountSnapshot {
     /// Exchange time each perp DEX's state was read at (`""` = default DEX). Fills at or before
     /// it are already included in `positions`. DEXs missing here fall back to `time`.
     pub as_of: HashMap<String, u64>,
+    /// Mark price of each coin with a position, as the exchange values it (position value ÷
+    /// size). Prices positions in coins the engine has no market data for, such as manual
+    /// trades or markets removed from the config.
+    pub marks: HashMap<String, Decimal>,
 }
 
 /// Best bid / ask with the local time it was received.

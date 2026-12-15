@@ -87,6 +87,9 @@ pub struct Engine<V: Venue> {
     /// Asset ids of every coin the snapshot can contain, not only the configured markets, so
     /// our own leftover orders in a market removed from the config can still be cancelled.
     asset_ids: HashMap<String, u32>,
+    /// Exchange marks from the latest account snapshot: values positions in coins without a
+    /// configured market (manual trades, markets removed from the config).
+    account_marks: HashMap<String, Decimal>,
     audit: Audit,
     kill_policy: KillPolicy,
     timing: Timing,
@@ -122,6 +125,7 @@ impl<V: Venue> Engine<V> {
             markets,
             equity: None,
             asset_ids,
+            account_marks: HashMap::new(),
             audit,
             kill_policy: cfg.kill_policy,
             timing: cfg.timing,
@@ -254,6 +258,7 @@ impl<V: Venue> Engine<V> {
     pub async fn start(&mut self, now: u64) -> anyhow::Result<()> {
         let snap = self.venue.snapshot().await?;
         self.oms.adopt_snapshot(&snap);
+        self.account_marks.extend(snap.marks.clone());
         let leftovers = self.own_cancels(&snap.open_orders);
         if !leftovers.is_empty() {
             warn!(count = leftovers.len(), "cancelling orders left by a previous run");
@@ -335,13 +340,30 @@ impl<V: Venue> Engine<V> {
         self.funding_hour = Some(hour);
     }
 
-    fn gross_other(&self, i: usize) -> Decimal {
-        self.markets
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| *j != i)
-            .map(|(_, m)| self.oms.worst_case_exposure(m.coin()) * m.price().unwrap_or_default())
-            .sum()
+    /// Worst-case exposure in every coin of the account other than market `i`'s, USD: the gross
+    /// limit is account-wide, so positions the engine does not trade (manual trades, markets
+    /// removed from the config) count too. Configured markets are valued at the live price,
+    /// others at the exchange mark from the latest snapshot. `Err(coin)` if one cannot be valued.
+    fn gross_other(&self, i: usize) -> Result<Decimal, String> {
+        let own = self.markets[i].coin();
+        let mut total = Decimal::ZERO;
+        for coin in self.oms.exposed_coins() {
+            let qty = self.oms.worst_case_exposure(&coin);
+            if coin == own || qty.is_zero() {
+                continue;
+            }
+            let px = self
+                .markets
+                .iter()
+                .find(|m| m.coin() == coin)
+                .and_then(Market::price)
+                .or_else(|| self.account_marks.get(&coin).copied());
+            match px {
+                Some(px) => total += qty * px,
+                None => return Err(coin),
+            }
+        }
+        Ok(total)
     }
 
     async fn place(&mut self, i: usize, intent: OrderIntent, reason: &str, now: u64) {
@@ -410,6 +432,7 @@ impl<V: Venue> Engine<V> {
             }
         };
         let report = self.oms.reconcile(&snap, now, self.timing.reconcile_grace_ms);
+        self.account_marks.extend(snap.marks.clone());
         let orphans = self.own_cancels(&report.orphan_orders);
         if !orphans.is_empty() {
             if let Err(e) = self.venue.cancel(&orphans).await {

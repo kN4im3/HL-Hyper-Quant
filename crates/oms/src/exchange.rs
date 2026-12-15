@@ -68,8 +68,12 @@ impl ExchangeApi for HlExchange {
             snap.as_of.insert(dex.clone(), state.time.unwrap_or(snap.time));
             snap.equity += state.margin_summary.account_value;
             for p in state.asset_positions {
-                if !p.position.szi.is_zero() {
-                    snap.positions.insert(p.position.coin, p.position.szi);
+                let p = p.position;
+                if !p.szi.is_zero() {
+                    if p.position_value > Decimal::ZERO {
+                        snap.marks.insert(p.coin.clone(), p.position_value / p.szi.abs());
+                    }
+                    snap.positions.insert(p.coin, p.szi);
                 }
             }
             for o in self.info.open_orders(self.user, dex).await? {

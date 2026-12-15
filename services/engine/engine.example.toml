@@ -35,6 +35,7 @@ allow_short = true
 [risk]
 max_order_notional = 300
 max_position_notional = 300
+# Account-wide: positions the engine does not trade (manual, removed markets) count too.
 max_gross_notional = 500
 max_price_deviation_bps = 100
 max_quote_age_ms = 10000

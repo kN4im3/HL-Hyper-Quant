@@ -53,7 +53,7 @@ fn d_rate() -> u32 {
 }
 
 /// Context for one order check, computed by the engine.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct OrderCheck {
     pub quote: Option<Quote>,
     /// Effective position in the order's coin.
@@ -61,8 +61,10 @@ pub struct OrderCheck {
     /// Signed quantity of other working orders in the same coin **on the same side as this
     /// order** (worst case: they fill, while orders on the other side may not).
     pub working: Decimal,
-    /// Worst-case exposure in all other coins, USD (see `Oms::worst_case_exposure`).
-    pub gross_other: Decimal,
+    /// Worst-case exposure in every other coin of the account, USD (see
+    /// `Oms::worst_case_exposure`), or `Err(coin)` if a position in `coin` cannot be valued: an
+    /// order adding risk is then rejected, as the gross limit cannot be checked.
+    pub gross_other: Result<Decimal, String>,
     /// Current hourly funding rate of the coin, if known.
     pub funding_rate: Option<Decimal>,
     pub now: u64,
@@ -79,6 +81,7 @@ pub enum RiskReject {
     GrossLimit { notional: Decimal },
     RateLimit,
     AdverseFunding { apr_pct: Decimal },
+    UnpricedExposure { coin: String },
 }
 
 impl std::fmt::Display for RiskReject {
@@ -163,7 +166,8 @@ impl RiskEngine {
             if after_notional > self.cfg.max_position_notional {
                 return Err(RiskReject::PositionLimit { notional: after_notional.round_dp(2) });
             }
-            let gross = c.gross_other + after_notional;
+            let gross_other = c.gross_other.clone().map_err(|coin| RiskReject::UnpricedExposure { coin })?;
+            let gross = gross_other + after_notional;
             if gross > self.cfg.max_gross_notional {
                 return Err(RiskReject::GrossLimit { notional: gross.round_dp(2) });
             }
@@ -248,7 +252,7 @@ mod tests {
             quote: Some(Quote { bid: dec!(99.9), ask: dec!(100.1), recv_ms: 1_000 }),
             position: dec!(0),
             working: dec!(0),
-            gross_other: dec!(0),
+            gross_other: Ok(dec!(0)),
             funding_rate: Some(dec!(0.0000125)),
             now: 2_000,
         }
@@ -288,9 +292,21 @@ mod tests {
             Err(RiskReject::PositionLimit { .. })
         ));
         assert!(matches!(
-            r.check_order(&o, &OrderCheck { gross_other: dec!(2600), ..ctx() }),
+            r.check_order(&o, &OrderCheck { gross_other: Ok(dec!(2600)), ..ctx() }),
             Err(RiskReject::GrossLimit { .. })
         ));
+    }
+
+    #[test]
+    fn unpriced_exposure_blocks_new_risk_but_not_reductions() {
+        let mut r = RiskEngine::new(cfg());
+        let c = OrderCheck { position: dec!(1), gross_other: Err("ETH".into()), ..ctx() };
+        assert_eq!(
+            r.check_order(&order(Side::Buy, dec!(99.9), dec!(1)), &c),
+            Err(RiskReject::UnpricedExposure { coin: "ETH".into() })
+        );
+        let close = OrderIntent { reduce_only: true, ..order(Side::Sell, dec!(100.1), dec!(1)) };
+        assert_eq!(r.check_order(&close, &c), Ok(()));
     }
 
     #[test]
@@ -304,7 +320,7 @@ mod tests {
         ));
         assert_eq!(r.check_order(&order(Side::Buy, dec!(99.9), dec!(1)), &c), Ok(()));
         // Covering an existing short shrinks it: allowed even though shorts pay.
-        let short = OrderCheck { position: dec!(-5), ..c };
+        let short = OrderCheck { position: dec!(-5), ..c.clone() };
         assert_eq!(r.check_order(&order(Side::Buy, dec!(99.9), dec!(1)), &short), Ok(()));
         // Flipping a long into an equal short does not grow |position| but opens the paying side.
         let long = OrderCheck { position: dec!(1), ..c };
