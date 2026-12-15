@@ -28,6 +28,9 @@ pub struct Oms {
     /// Fills at or before these times are already in the adopted positions: per DEX, plus a default.
     fill_cutoff: HashMap<String, u64>,
     default_cutoff: Option<u64>,
+    /// Per coin: the exchange time of the snapshot whose position was last adopted. Fills at or
+    /// before it are inside that position (e.g. replayed after a WebSocket outage).
+    coin_cutoff: HashMap<String, u64>,
 }
 
 /// What a reconciliation found and did.
@@ -71,6 +74,7 @@ impl Oms {
             suspect: HashMap::new(),
             fill_cutoff: HashMap::new(),
             default_cutoff: None,
+            coin_cutoff: HashMap::new(),
         }
     }
 
@@ -145,10 +149,12 @@ impl Oms {
         self.default_cutoff = Some(snap.time);
     }
 
-    /// True if a fill is already reflected in the positions adopted at startup.
+    /// True if a fill is already reflected in a position adopted from the exchange, at startup
+    /// or by reconciliation.
     fn before_snapshot(&self, f: &Fill) -> bool {
-        let dex = f.coin.split_once(':').map_or("", |(d, _)| d);
-        self.fill_cutoff.get(dex).copied().or(self.default_cutoff).is_some_and(|cutoff| f.time <= cutoff)
+        let startup = self.fill_cutoff.get(dex_of(&f.coin)).copied().or(self.default_cutoff);
+        let adopted = self.coin_cutoff.get(&f.coin).copied();
+        startup.max(adopted).is_some_and(|cutoff| f.time <= cutoff)
     }
 
     /// Register a new order before sending it.
@@ -381,8 +387,13 @@ impl Oms {
                 continue;
             }
             if self.suspect.get(&coin) == Some(&theirs) {
-                // Same disagreement twice in a row: not a message in flight. Trust the exchange.
+                // Same disagreement twice in a row: not a message in flight. Trust the exchange,
+                // and remember as of when, so fills it already contains are not applied again
+                // if they arrive later (e.g. replayed when a disconnected fill stream returns).
                 self.positions.insert(coin.clone(), theirs);
+                let as_of = snap.as_of.get(dex_of(&coin)).copied().unwrap_or(snap.time);
+                let cutoff = self.coin_cutoff.entry(coin.clone()).or_default();
+                *cutoff = (*cutoff).max(as_of);
                 for o in self.orders.values_mut().filter(|o| o.intent.coin == coin) {
                     o.filled = o.filled.max(o.reported_filled);
                 }
@@ -410,6 +421,11 @@ impl Oms {
         }
         report
     }
+}
+
+/// Perp DEX of a coin name: `"xyz"` for `xyz:NVDA`, `""` for the default DEX.
+fn dex_of(coin: &str) -> &str {
+    coin.split_once(':').map_or("", |(d, _)| d)
 }
 
 #[cfg(test)]
@@ -524,6 +540,39 @@ mod tests {
             open_orders: orders,
             as_of: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn fills_replayed_after_an_adopted_position_are_not_applied_again() {
+        let mut m = oms();
+        let at = |t: u64| {
+            let mut s = snap(&[("BTC", dec!(1))], vec![]);
+            s.time = t;
+            s
+        };
+        // The fill stream is down: the exchange shows a fill we have not seen, twice → adopted.
+        m.reconcile(&at(1_000), 1_000, 0);
+        let r = m.reconcile(&at(31_000), 31_000, 0);
+        assert_eq!(r.adopted_positions.len(), 1);
+        assert_eq!(m.position("BTC"), dec!(1));
+        // The stream comes back and replays that fill: already in the adopted position.
+        let fill = |tid: u64, time: u64| Fill {
+            coin: "BTC".into(),
+            side: Side::Buy,
+            px: dec!(100),
+            sz: dec!(1),
+            fee: dec!(0),
+            time,
+            oid: 7,
+            cloid: None,
+            tid,
+            crossed: false,
+        };
+        assert!(!m.on_fill(&fill(1, 500), 32_000));
+        assert_eq!(m.position("BTC"), dec!(1));
+        // A genuinely new fill still counts.
+        assert!(m.on_fill(&fill(2, 32_000), 32_000));
+        assert_eq!(m.position("BTC"), dec!(2));
     }
 
     #[test]

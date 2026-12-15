@@ -54,7 +54,11 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let cfg: Config = toml::from_str(CONFIG).unwrap();
+        Self::with_config(CONFIG)
+    }
+
+    fn with_config(text: &str) -> Self {
+        let cfg: Config = toml::from_str(text).unwrap();
         cfg.validate().unwrap();
         let (sim, events) = SimExchange::new(SimConfig {
             initial_equity: dec!(10000),
@@ -389,4 +393,45 @@ async fn shutdown_disarms_dead_man_only_when_orders_are_gone() {
     e.shutdown(now + 1_000).await;
     assert_eq!(e.venue.0.snapshot().await.unwrap().open_orders.len(), 1);
     assert!(e.venue.0.scheduled_cancel().is_some(), "exchange will still cancel it at the deadline");
+}
+
+#[tokio::test]
+async fn cancel_only_kill_cancels_and_never_trades_back_a_racing_fill() {
+    let mut h = Harness::with_config(&CONFIG.replace(r#"kill_policy = "flatten""#, r#"kill_policy = "cancel_only""#));
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.quote(dec!(109.9), dec!(110.1));
+    h.engine.start(h.now).await.unwrap();
+    h.bar(6, dec!(110));
+    h.tick(1000).await;
+    assert_eq!(h.working().len(), 1, "opening buy resting");
+
+    // Kill while flat, and the opening buy fills before the next tick can cancel it.
+    h.engine.kill("operator", h.now);
+    h.quote(dec!(109.5), dec!(109.8));
+    assert_eq!(h.position(), dec!(9.0909));
+    for _ in 0..5 {
+        h.tick(2000).await;
+    }
+    assert!(h.working().is_empty());
+    assert_eq!(h.position(), dec!(9.0909), "position kept: no reduce-only order to undo the fill");
+    assert_eq!(h.engine.venue.stats().fills, 1);
+
+    // A resting order at kill time is cancelled, and nothing replaces it.
+    let mut h = Harness::with_config(&CONFIG.replace(r#"kill_policy = "flatten""#, r#"kill_policy = "cancel_only""#));
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.quote(dec!(109.9), dec!(110.1));
+    h.engine.start(h.now).await.unwrap();
+    h.bar(6, dec!(110));
+    h.tick(1000).await;
+    h.engine.kill("operator", h.now);
+    h.tick(1000).await;
+    for _ in 0..70 {
+        h.tick(1000).await;
+    }
+    assert!(h.engine.venue.snapshot().await.unwrap().open_orders.is_empty());
+    assert_eq!(h.position(), dec!(0));
 }

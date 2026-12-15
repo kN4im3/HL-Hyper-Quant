@@ -13,7 +13,7 @@ use hl_oms::exchange::{ExchangeApi, ExchangeEvent, HlExchange};
 use hl_oms::executor::{ExecAction, Executor};
 use hl_oms::risk::{OrderCheck, RiskEngine};
 use hl_oms::sim::{SimExchange, SimStats};
-use hl_oms::{CloidGen, Oms, OrderIntent, Quote};
+use hl_oms::{CloidGen, Oms, OrderIntent, OrderStatus, Quote};
 use hl_strategy::{Bar, Strategy};
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -264,6 +264,10 @@ impl<V: Venue> Engine<V> {
         if !self.started {
             return;
         }
+        if self.risk.killed().is_some() && self.kill_policy == KillPolicy::CancelOnly {
+            self.cancel_all_working("kill switch (cancel only)", now).await;
+            return;
+        }
         for i in 0..self.markets.len() {
             let m = &self.markets[i];
             if m.blocked_until > now {
@@ -279,6 +283,20 @@ impl<V: Venue> Engine<V> {
                 }
                 None => {}
             }
+        }
+    }
+
+    /// Cancel every working order of ours that is not already being cancelled. Never places.
+    async fn cancel_all_working(&mut self, reason: &str, now: u64) {
+        let open: Vec<(Cloid, u32, String)> = self
+            .markets
+            .iter()
+            .flat_map(|m| self.oms.working_orders(m.coin()))
+            .filter(|o| o.status != OrderStatus::PendingCancel)
+            .map(|o| (o.cloid, o.intent.asset, o.intent.coin.clone()))
+            .collect();
+        for (cloid, asset, coin) in open {
+            self.cancel(cloid, asset, &coin, reason, now).await;
         }
     }
 
@@ -400,12 +418,13 @@ impl<V: Venue> Engine<V> {
     fn on_kill(&mut self, reason: &str, now: u64) {
         error!(reason, policy = ?self.kill_policy, "KILL SWITCH: no new risk until restart");
         self.audit.log(now, "kill", json!({"reason": reason, "policy": format!("{:?}", self.kill_policy)}));
-        for m in &self.markets {
-            let target = match self.kill_policy {
-                KillPolicy::Flatten => Decimal::ZERO,
-                KillPolicy::CancelOnly => self.oms.effective_position(m.coin()),
-            };
-            self.exec.set_target(m.coin(), target, now);
+        // Flatten: drive every target to zero with reduce-only orders (the only ones risk now
+        // allows). Cancel only: `tick` cancels working orders and places nothing at all, so a
+        // fill racing the cancel is kept rather than traded back.
+        if self.kill_policy == KillPolicy::Flatten {
+            for m in &self.markets {
+                self.exec.set_target(m.coin(), Decimal::ZERO, now);
+            }
         }
     }
 

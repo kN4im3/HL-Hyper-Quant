@@ -9,7 +9,8 @@ use hl_client::{Address, ExchangeClient, InfoClient, Network, PrivateKeySigner, 
 use hl_oms::Quote;
 use hl_oms::exchange::{ExchangeEvent, HlExchange, events_from_ws};
 use hl_oms::sim::{SimConfig, SimExchange};
-use tokio::sync::mpsc::UnboundedReceiver;
+use hl_strategy::Bar;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
 
@@ -137,7 +138,10 @@ async fn run_loop<V: Venue>(
     let started_at = now_ms();
 
     // Warm up the strategies with history, so the first live bar already has full channels.
-    let mut next_poll = Vec::with_capacity(engine.markets.len());
+    // After that each market's bars are polled by its own task: a slow or retrying candle
+    // request must never hold up heartbeats, fills or shutdown in the loop below.
+    let (bar_tx, mut bar_rx) = mpsc::channel::<(String, Bar)>(64);
+    let mut pollers = Vec::with_capacity(engine.markets.len());
     for i in 0..engine.markets.len() {
         let (coin, iv, interval, need) = {
             let m = &engine.markets[i];
@@ -151,7 +155,15 @@ async fn run_loop<V: Venue>(
         }
         let m = &engine.markets[i];
         info!(%coin, %interval, bars = closed.len(), exposure = %m.exposure, last_close = ?closed.last().map(|b| b.close), "warmup done");
-        next_poll.push(next_boundary(now, iv, t.bar_delay_ms));
+        pollers.push(tokio::spawn(poll_bars(
+            info.clone(),
+            coin.clone(),
+            interval,
+            iv,
+            t.bar_delay_ms,
+            m.last_bar_open,
+            bar_tx.clone(),
+        )));
         refresh_quote(&info, &mut engine, &coin).await;
     }
 
@@ -192,30 +204,12 @@ async fn run_loop<V: Venue>(
             ev = recv_opt(&mut sim_rx) => {
                 if let Some(ev) = ev { engine.on_event(ev, now_ms()); }
             }
+            Some((coin, bar)) = bar_rx.recv() => {
+                engine.on_bar(&coin, &bar, now_ms());
+            }
             _ = tick.tick() => {
                 let now = now_ms();
                 engine.check_kill_file(&kill_file, now);
-                for (i, due) in next_poll.iter_mut().enumerate() {
-                    if now < *due { continue; }
-                    let (coin, iv, interval, last) = {
-                        let m = &engine.markets[i];
-                        (m.coin().to_owned(), m.interval_ms, m.cfg.interval.clone(), m.last_bar_open)
-                    };
-                    let from = last.map_or(now.saturating_sub(3 * iv), |l| l + iv);
-                    match fetch_bars(&info, &coin, &interval, from, now).await {
-                        Ok(bars) => {
-                            let mut fresh = false;
-                            for b in bars.iter().filter(|b| b.is_closed(now)) {
-                                fresh |= engine.on_bar(&coin, b, now);
-                            }
-                            *due = if fresh { next_boundary(now, iv, t.bar_delay_ms) } else { now + 5_000 };
-                        }
-                        Err(e) => {
-                            warn!(%coin, error = %e, "bar fetch failed; retrying");
-                            *due = now + 10_000;
-                        }
-                    }
-                }
                 for coin in engine.stale_quotes(now, cfg.risk.max_quote_age_ms / 2) {
                     refresh_quote(&info, &mut engine, &coin).await;
                 }
@@ -226,9 +220,54 @@ async fn run_loop<V: Venue>(
             _ = status.tick() => info!(status = %engine.status(now_ms()), "status"),
         }
     }
+    for p in &pollers {
+        p.abort();
+    }
     engine.shutdown(now_ms()).await;
     ws.shutdown();
     Ok(())
+}
+
+/// Fetch each newly closed bar shortly after its interval ends and send it to the loop.
+async fn poll_bars(
+    info: InfoClient,
+    coin: String,
+    interval: String,
+    iv: u64,
+    delay_ms: u64,
+    mut last_open: Option<u64>,
+    tx: mpsc::Sender<(String, Bar)>,
+) {
+    let mut due = next_boundary(now_ms(), iv, delay_ms);
+    loop {
+        let wait = due.saturating_sub(now_ms());
+        if wait > 0 {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+        }
+        let now = now_ms();
+        let from = last_open.map_or(now.saturating_sub(3 * iv), |l| l + iv);
+        match fetch_bars(&info, &coin, &interval, from, now).await {
+            Ok(bars) => {
+                let mut fresh = false;
+                for b in bars.into_iter().filter(|b| b.is_closed(now)) {
+                    if last_open.is_some_and(|l| b.open_time <= l) {
+                        continue;
+                    }
+                    last_open = Some(b.open_time);
+                    fresh = true;
+                    if tx.send((coin.clone(), b)).await.is_err() {
+                        return; // engine loop has stopped
+                    }
+                }
+                // Not published yet: try again shortly.
+                due = if fresh { next_boundary(now, iv, delay_ms) } else { now + 5_000 };
+            }
+            Err(e) => {
+                warn!(%coin, error = %e, "bar fetch failed; retrying");
+                due = now_ms() + 10_000;
+            }
+        }
+    }
 }
 
 fn on_ws_message<V: Venue>(engine: &mut Engine<V>, msg: &WsMessage, started_at: u64) {

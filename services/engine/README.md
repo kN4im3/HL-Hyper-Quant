@@ -60,7 +60,7 @@ cargo run --release -p hl-engine -- backtest --coin xyz:NVDA --interval 1h --day
 ### 停止与熔断
 
 - `Ctrl-C` / `SIGTERM`：撤掉本引擎所有挂单、清除死人开关后退出，**持仓保留**（下次启动会接管）。
-- 熔断（日亏损、回撤，或在 `state_dir` 下创建 `KILL` 文件）：不再开新仓，按 `kill_policy` 处理：`flatten` 用 reduce-only 单平掉所有持仓，`cancel_only` 只撤单保持持仓。熔断后需要人工重启才恢复。
+- 熔断（日亏损、回撤，或在 `state_dir` 下创建 `KILL` 文件）：不再开新仓，按 `kill_policy` 处理：`flatten` 用 reduce-only 单平掉所有持仓，`cancel_only` 只撤单、此后不再下任何单（撤单途中成交的部分也保留，不会反向平掉）。熔断后需要人工重启才恢复。
 
 ```bash
 touch var/engine/KILL     # 紧急停止开新仓并平仓

@@ -22,7 +22,8 @@ pub enum Mode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KillPolicy {
-    /// Cancel orders and keep positions as they are.
+    /// Cancel orders and place nothing more: positions stay as they are, including any fill
+    /// that raced the cancel.
     CancelOnly,
     /// Cancel orders and close all positions (reduce-only).
     Flatten,
