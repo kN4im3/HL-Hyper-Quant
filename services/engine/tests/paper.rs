@@ -641,3 +641,40 @@ async fn gross_limit_reserves_room_for_resting_orders_the_engine_does_not_manage
     assert!(breakout_with_resting_manual_eth_buy(dec!(1)).await, "$90 ETH bid + $1000 BTC fits under $2000");
     assert!(!breakout_with_resting_manual_eth_buy(dec!(16.7)).await, "$1503 ETH bid + $1000 BTC does not");
 }
+
+#[tokio::test]
+async fn an_order_filled_while_fills_were_lost_is_not_placed_again() {
+    let mut h = Harness::new();
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.quote(dec!(109.9), dec!(110.1));
+    h.engine.start(h.now).await.unwrap();
+    h.bar(6, dec!(110));
+    h.tick(1000).await;
+    assert_eq!(h.working().len(), 1, "entry order resting");
+
+    // The market trades through our bid while the fill stream is down: the fill message is lost.
+    h.engine.on_quote("BTC", Quote { bid: dec!(109.5), ask: dec!(109.8), recv_ms: h.now }, h.now);
+    while h.events.try_recv().is_ok() {}
+    h.last_quote = Some((dec!(109.5), dec!(109.8)));
+
+    // Reconcile: the order is gone, the exchange holds the long we have not seen yet.
+    h.now += 30_000;
+    h.quote(dec!(109.5), dec!(109.8));
+    h.engine.reconcile(h.now).await;
+    assert_eq!(h.position(), dec!(0));
+    assert!(h.engine.oms.position_unsettled("BTC"));
+    h.tick(1000).await;
+    assert!(h.working().is_empty(), "the filled entry must not be bought a second time");
+
+    // Next reconcile adopts the exchange's position: at target, nothing to do.
+    h.now += 30_000;
+    h.quote(dec!(109.5), dec!(109.8));
+    h.engine.reconcile(h.now).await;
+    assert_eq!(h.position(), dec!(9.0909));
+    assert!(!h.engine.oms.position_unsettled("BTC"));
+    h.tick(1000).await;
+    assert!(h.working().is_empty());
+    assert_eq!(h.engine.venue.snapshot().await.unwrap().positions["BTC"], dec!(9.0909), "bought once");
+}

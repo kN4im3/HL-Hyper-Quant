@@ -333,6 +333,9 @@ impl<V: Venue> Engine<V> {
             let working = self.oms.working_orders(m.coin());
             let action = self.exec.plan(&m.asset, pos, &working, m.quote, now);
             match action {
+                // Our position may be stale (a fill the exchange reports but we have not seen):
+                // placing now could repeat an order that already filled. Wait for it to settle.
+                Some(ExecAction::Place { .. }) if self.oms.position_unsettled(m.coin()) => {}
                 Some(ExecAction::Place { intent, reason }) => self.place(i, intent, reason, now).await,
                 Some(ExecAction::Cancel { cloid, coin, asset, reason }) => {
                     self.cancel(cloid, asset, &coin, reason, now).await;

@@ -158,11 +158,23 @@ impl Oms {
     /// Largest absolute position `coin` can reach with what is working now, ours and unmanaged
     /// orders alike: any subset of them may fill, so a pending reduction is never assumed to
     /// have happened.
+    ///
+    /// While the exchange reports a different position that is not yet explained (see
+    /// [`Oms::position_unsettled`]), the worse of the two is taken.
     pub fn worst_case_exposure(&self, coin: &str) -> Decimal {
-        let pos = self.effective_position(coin);
         let (buy, sell) = self.working_by_side(coin);
         let ext = self.external_orders(coin);
-        pos.abs().max((pos + buy + ext.buy).abs()).max((pos - sell - ext.sell).abs())
+        let worst = |pos: Decimal| pos.abs().max((pos + buy + ext.buy).abs()).max((pos - sell - ext.sell).abs());
+        let ours = worst(self.effective_position(coin));
+        self.suspect.get(coin).map_or(ours, |theirs| ours.max(worst(*theirs)))
+    }
+
+    /// The exchange reported a position in `coin` that differs from ours and no fill has
+    /// explained it yet (e.g. an order filled while the fill stream was down). Our position may
+    /// be stale, so nothing should be placed in `coin` until this clears: when the missing fill
+    /// arrives, or when the next reconcile adopts the exchange's position.
+    pub fn position_unsettled(&self, coin: &str) -> bool {
+        self.suspect.contains_key(coin)
     }
 
     /// Every coin with a position, a working order, a reported fill not yet confirmed (e.g. an
@@ -179,6 +191,7 @@ impl Oms {
                     .map(|o| o.intent.coin.clone()),
             )
             .chain(self.external.keys().cloned())
+            .chain(self.suspect.keys().cloned())
             .collect()
     }
 
@@ -351,7 +364,12 @@ impl Oms {
         if self.before_snapshot(f) {
             return false;
         }
-        *self.positions.entry(f.coin.clone()).or_default() += f.side.sign() * f.sz;
+        let pos = self.positions.entry(f.coin.clone()).or_default();
+        *pos += f.side.sign() * f.sz;
+        if self.suspect.get(&f.coin) == Some(pos) {
+            // The fill that explains the disagreement arrived: settled.
+            self.suspect.remove(&f.coin);
+        }
         if let Some(cloid) = self.lookup(f.cloid, f.oid) {
             self.set_oid(cloid, f.oid);
             if let Some(o) = self.orders.get_mut(&cloid) {
@@ -629,6 +647,22 @@ mod tests {
         // A genuinely new fill still counts.
         assert!(m.on_fill(&fill(2, 32_000), 32_000));
         assert_eq!(m.position("BTC"), dec!(2));
+    }
+
+    #[test]
+    fn unexplained_exchange_position_blocks_until_its_fill_arrives() {
+        let mut m = oms();
+        let o = m.create(intent(Side::Buy, dec!(2)), 0);
+        m.on_place_result(o.cloid, &ActionStatus::Resting { oid: 5, cloid: None }, 0);
+        // Filled while fill messages were lost: gone from the book, the exchange holds 2.
+        m.reconcile(&snap(&[("BTC", dec!(2))], vec![]), 20_000, 15_000);
+        assert_eq!(m.position("BTC"), dec!(0));
+        assert!(m.position_unsettled("BTC"));
+        assert_eq!(m.worst_case_exposure("BTC"), dec!(2), "the exchange's position counts meanwhile");
+        // The fill message turns up: positions agree again, no need to wait for reconcile.
+        m.on_fill(&fill(&o, dec!(2), 77), 21_000);
+        assert_eq!(m.position("BTC"), dec!(2));
+        assert!(!m.position_unsettled("BTC"));
     }
 
     #[test]
