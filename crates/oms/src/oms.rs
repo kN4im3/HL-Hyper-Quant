@@ -108,6 +108,25 @@ impl Oms {
             + self.orders.values().filter(|o| o.intent.coin == coin).map(Order::signed_unconfirmed).sum::<Decimal>()
     }
 
+    /// Remaining quantity of working buy orders and of working sell orders (both ≥ 0).
+    pub fn working_by_side(&self, coin: &str) -> (Decimal, Decimal) {
+        self.orders.values().filter(|o| o.intent.coin == coin && o.status.is_working()).fold(
+            (Decimal::ZERO, Decimal::ZERO),
+            |(buy, sell), o| match o.intent.side {
+                crate::Side::Buy => (buy + o.remaining(), sell),
+                crate::Side::Sell => (buy, sell + o.remaining()),
+            },
+        )
+    }
+
+    /// Largest absolute position `coin` can reach with what is working now: any subset of the
+    /// working orders may fill, so a pending reduction is never assumed to have happened.
+    pub fn worst_case_exposure(&self, coin: &str) -> Decimal {
+        let pos = self.effective_position(coin);
+        let (buy, sell) = self.working_by_side(coin);
+        pos.abs().max((pos + buy).abs()).max((pos - sell).abs())
+    }
+
     /// Signed quantity still working on the book for `coin`.
     pub fn working_qty(&self, coin: &str) -> Decimal {
         self.orders.values().filter(|o| o.intent.coin == coin).map(Order::signed_working).sum()
@@ -505,6 +524,23 @@ mod tests {
             open_orders: orders,
             as_of: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn worst_case_exposure_does_not_net_pending_reductions() {
+        let mut m = oms();
+        m.adopt_snapshot(&snap(&[("BTC", dec!(10))], vec![]));
+        assert_eq!(m.worst_case_exposure("BTC"), dec!(10));
+        // A resting order to close the position: until it fills, the position is still there.
+        let close = m.create(intent(Side::Sell, dec!(10)), 0);
+        m.on_place_result(close.cloid, &ActionStatus::Resting { oid: 1, cloid: None }, 0);
+        assert_eq!(m.working_qty("BTC") + m.position("BTC"), dec!(0), "netted view says flat");
+        assert_eq!(m.worst_case_exposure("BTC"), dec!(10));
+        // An order that would flip past zero: worst case is the larger side.
+        let flip = m.create(intent(Side::Sell, dec!(15)), 0);
+        m.on_place_result(flip.cloid, &ActionStatus::Resting { oid: 2, cloid: None }, 0);
+        assert_eq!(m.worst_case_exposure("BTC"), dec!(15));
+        assert_eq!(m.working_by_side("BTC"), (dec!(0), dec!(25)));
     }
 
     #[test]

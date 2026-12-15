@@ -300,20 +300,18 @@ impl<V: Venue> Engine<V> {
             .iter()
             .enumerate()
             .filter(|(j, _)| *j != i)
-            .map(|(_, m)| {
-                let qty = self.oms.effective_position(m.coin()) + self.oms.working_qty(m.coin());
-                qty.abs() * m.price().unwrap_or_default()
-            })
+            .map(|(_, m)| self.oms.worst_case_exposure(m.coin()) * m.price().unwrap_or_default())
             .sum()
     }
 
     async fn place(&mut self, i: usize, intent: OrderIntent, reason: &str, now: u64) {
         let m = &self.markets[i];
         let coin = m.coin().to_owned();
+        let (buys, sells) = self.oms.working_by_side(&coin);
         let check = OrderCheck {
             quote: m.quote,
             position: self.oms.effective_position(&coin),
-            working: self.oms.working_qty(&coin),
+            working: if intent.side.is_buy() { buys } else { -sells },
             gross_other: self.gross_other(i),
             funding_rate: m.funding,
             now,

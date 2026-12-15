@@ -58,9 +58,10 @@ pub struct OrderCheck {
     pub quote: Option<Quote>,
     /// Effective position in the order's coin.
     pub position: Decimal,
-    /// Signed quantity of other working orders in the same coin.
+    /// Signed quantity of other working orders in the same coin **on the same side as this
+    /// order** (worst case: they fill, while orders on the other side may not).
     pub working: Decimal,
-    /// Exposure in all other coins, USD.
+    /// Worst-case exposure in all other coins, USD (see `Oms::worst_case_exposure`).
     pub gross_other: Decimal,
     /// Current hourly funding rate of the coin, if known.
     pub funding_rate: Option<Decimal>,
