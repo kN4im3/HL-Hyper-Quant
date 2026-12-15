@@ -66,3 +66,5 @@ status_secs = 60
 reconcile_grace_ms = 15000
 bar_delay_ms = 3000
 reject_backoff_ms = 30000
+# Closed bars replayed through the strategy at startup, so a restart resumes its direction (≤ 5000).
+history_bars = 1000

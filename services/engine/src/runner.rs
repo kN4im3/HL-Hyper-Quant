@@ -139,7 +139,8 @@ async fn run_loop<V: Venue>(
     }
     let started_at = now_ms();
 
-    // Warm up the strategies with history, so the first live bar already has full channels.
+    // Replay history through the strategies, so the first live bar already has full channels and
+    // each strategy is back in the direction its last entry or exit left it (see `history_bars`).
     // After that each market's bars are polled by its own task: a slow or retrying candle
     // request must never hold up heartbeats, fills or shutdown in the loop below.
     let (bar_tx, mut bar_rx) = mpsc::channel::<(String, Bar)>(64);
@@ -147,7 +148,12 @@ async fn run_loop<V: Venue>(
     for i in 0..engine.markets.len() {
         let (coin, iv, interval, need) = {
             let m = &engine.markets[i];
-            (m.coin().to_owned(), m.interval_ms, m.cfg.interval.clone(), m.strategy.warmup_bars() as u64 + 5)
+            (
+                m.coin().to_owned(),
+                m.interval_ms,
+                m.cfg.interval.clone(),
+                (m.strategy.warmup_bars() as u64 + 5).max(t.history_bars),
+            )
         };
         let now = now_ms();
         let bars = fetch_bars(&info, &coin, &interval, now.saturating_sub(need * iv), now).await?;

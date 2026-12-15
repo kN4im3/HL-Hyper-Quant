@@ -563,3 +563,51 @@ async fn gross_limit_counts_positions_outside_the_configured_markets() {
     assert!(!breakout_with_manual_eth(dec!(15), true).await, "$1500 ETH + $1000 BTC does not");
     assert!(!breakout_with_manual_eth(dec!(1), false).await, "an ETH position that cannot be valued blocks new risk");
 }
+
+/// The simulator, except cancels are answered with an error status and do nothing.
+struct CancelsIgnored(SimExchange);
+
+impl ExchangeApi for CancelsIgnored {
+    async fn place(
+        &self,
+        orders: &[(hl_client::Cloid, hl_oms::OrderIntent)],
+    ) -> hl_client::Result<Vec<hl_client::types::exchange::ActionStatus>> {
+        self.0.place(orders).await
+    }
+    async fn cancel(
+        &self,
+        cancels: &[(u32, hl_client::Cloid)],
+    ) -> hl_client::Result<Vec<hl_client::types::exchange::ActionStatus>> {
+        Ok(cancels.iter().map(|_| hl_client::types::exchange::ActionStatus::Error("busy".into())).collect())
+    }
+    async fn schedule_cancel(&self, at_ms: Option<u64>) -> hl_client::Result<()> {
+        self.0.schedule_cancel(at_ms).await
+    }
+    async fn snapshot(&self) -> hl_client::Result<hl_oms::AccountSnapshot> {
+        self.0.snapshot().await
+    }
+}
+
+impl hl_engine::engine::Venue for CancelsIgnored {}
+
+#[tokio::test]
+async fn start_refuses_to_trade_while_a_leftover_order_is_still_open() {
+    let sim = sim();
+    sim.on_quote("BTC", Quote { bid: dec!(99.9), ask: dec!(100.1), recv_ms: 0 }, 0);
+    let leftover = hl_oms::OrderIntent {
+        coin: "BTC".into(),
+        asset: 0,
+        side: hl_oms::Side::Buy,
+        px: dec!(95),
+        sz: dec!(1),
+        tif: hl_client::types::exchange::Tif::Alo,
+        reduce_only: false,
+    };
+    // Same engine name ("test") → our cloid tag.
+    sim.place(&[(hl_oms::CloidGen::new("test", 1).next_cloid(), leftover)]).await.unwrap();
+
+    let mut e = engine_with(CancelsIgnored(sim));
+    let err = e.start(T0).await.unwrap_err();
+    assert!(err.to_string().contains("still open"), "{err}");
+    assert!(!e.is_started(), "no trading while risk cannot see the leftover order");
+}

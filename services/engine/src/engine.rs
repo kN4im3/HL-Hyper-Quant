@@ -23,6 +23,9 @@ use tracing::{error, info, warn};
 use crate::audit::Audit;
 use crate::config::{Config, KillPolicy, MarketConfig, Timing};
 
+/// Rounds of cancel-and-check for leftover orders before `start` gives up.
+const START_CANCEL_ATTEMPTS: usize = 3;
+
 /// The exchange plus the hooks the simulator needs to follow the market.
 pub trait Venue: ExchangeApi {
     fn on_quote(&self, _coin: &str, _quote: Quote, _exch_time: u64) {}
@@ -254,16 +257,42 @@ impl<V: Venue> Engine<V> {
 
     // ---- lifecycle ----------------------------------------------------------------------
 
-    /// Read the account, take over its positions, clean up our leftover orders, then trade.
+    /// Clean up our leftover orders, take over the account's positions, then trade.
+    ///
+    /// The OMS does not know leftover orders, so risk checks could not count them: trading
+    /// starts only once a snapshot shows none of ours open. Positions are adopted from that
+    /// snapshot, so a leftover that filled before its cancel is included.
     pub async fn start(&mut self, now: u64) -> anyhow::Result<()> {
-        let snap = self.venue.snapshot().await?;
+        let mut snap = self.venue.snapshot().await?;
+        let mut cancelled = 0;
+        for _ in 0..START_CANCEL_ATTEMPTS {
+            let leftovers = self.own_cancels(&snap.open_orders);
+            if leftovers.is_empty() {
+                break;
+            }
+            warn!(count = leftovers.len(), "cancelling orders left by a previous run");
+            cancelled += leftovers.len();
+            match self.venue.cancel(&leftovers).await {
+                Ok(statuses) => {
+                    for st in statuses.iter().filter(|s| matches!(s, ActionStatus::Error(_) | ActionStatus::Unknown(_)))
+                    {
+                        warn!(status = ?st, "leftover cancel not confirmed");
+                    }
+                }
+                Err(e) => warn!(error = %e, "cancelling leftover orders failed"),
+            }
+            snap = self.venue.snapshot().await?;
+        }
+        let left = snap.open_orders.iter().filter(|o| o.cloid.is_some_and(|c| self.oms.is_ours(&c))).count();
+        if left > 0 {
+            self.audit.log(now, "start_orders_left", json!({"orders": left}));
+            anyhow::bail!(
+                "{left} order(s) of ours from a previous run are still open after cancelling; not trading \
+                 (cancel them by hand, then restart)"
+            );
+        }
         self.oms.adopt_snapshot(&snap);
         self.account_marks.extend(snap.marks.clone());
-        let leftovers = self.own_cancels(&snap.open_orders);
-        if !leftovers.is_empty() {
-            warn!(count = leftovers.len(), "cancelling orders left by a previous run");
-            self.venue.cancel(&leftovers).await?;
-        }
         self.risk.on_account(snap.equity, now);
         self.equity = Some(snap.equity);
         let positions: Vec<_> =
@@ -272,7 +301,7 @@ impl<V: Venue> Engine<V> {
         self.audit.log(
             now,
             "start",
-            json!({"equity": snap.equity, "positions": snap.positions, "leftover_orders": leftovers.len()}),
+            json!({"equity": snap.equity, "positions": snap.positions, "leftover_orders": cancelled}),
         );
         // Size targets now that prices are known.
         for i in 0..self.markets.len() {

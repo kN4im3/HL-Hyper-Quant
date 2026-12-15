@@ -156,6 +156,24 @@ pub(crate) mod tests {
             .collect()
     }
 
+    #[test]
+    fn direction_depends_on_history_beyond_the_lookback() {
+        let cfg = DonchianConfig { entry_period: 5, exit_period: 3, allow_short: true };
+        // Breakout to 110, then a long sideways stretch that never triggers the exit.
+        let mut closes = vec![100; 6];
+        closes.extend(std::iter::repeat_n(110, 30));
+        let all = bars(&closes);
+
+        let mut full = Donchian::new("t", cfg);
+        let replayed = all.iter().map(|b| full.on_bar(b)).last().unwrap();
+        assert_eq!(replayed, dec!(1), "replaying from before the entry restores the long");
+
+        // Only the last lookback + 5 bars (the old warmup): the entry is out of sight.
+        let mut short = Donchian::new("t", cfg);
+        let warm = all[all.len() - (short.warmup_bars() + 5)..].iter().map(|b| short.on_bar(b)).last().unwrap();
+        assert_eq!(warm, dec!(0), "a short warmup comes back flat and would close the position");
+    }
+
     fn run(cfg: DonchianConfig, closes: &[i64]) -> Vec<Direction> {
         let mut s = Donchian::new("t", cfg);
         bars(closes)
