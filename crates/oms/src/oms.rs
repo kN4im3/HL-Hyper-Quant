@@ -131,13 +131,19 @@ impl Oms {
         pos.abs().max((pos + buy).abs()).max((pos - sell).abs())
     }
 
-    /// Every coin with a position or a working order, configured or not.
+    /// Every coin with a position, a working order or a reported fill not yet confirmed
+    /// (e.g. an IOC that filled on placement), configured or not.
     pub fn exposed_coins(&self) -> HashSet<String> {
         self.positions
             .iter()
             .filter(|(_, q)| !q.is_zero())
             .map(|(c, _)| c.clone())
-            .chain(self.orders.values().filter(|o| o.status.is_working()).map(|o| o.intent.coin.clone()))
+            .chain(
+                self.orders
+                    .values()
+                    .filter(|o| o.status.is_working() || !o.signed_unconfirmed().is_zero())
+                    .map(|o| o.intent.coin.clone()),
+            )
             .collect()
     }
 
@@ -501,6 +507,8 @@ mod tests {
         assert_eq!(m.position("BTC"), dec!(0));
         assert_eq!(m.effective_position("BTC"), dec!(-1));
         assert_eq!(m.working_qty("BTC"), dec!(0));
+        assert!(m.exposed_coins().contains("BTC"), "terminal order with an unconfirmed fill is still exposure");
+        assert_eq!(m.worst_case_exposure("BTC"), dec!(1));
         let o = m.order(&o.cloid).unwrap().clone();
         m.on_fill(&fill(&o, dec!(1), 5), 2);
         assert_eq!(m.position("BTC"), dec!(-1));

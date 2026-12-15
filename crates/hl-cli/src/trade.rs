@@ -201,12 +201,35 @@ pub async fn approve_agent(ctx: &Ctx, name: &str, out: &Path) -> Result<()> {
     write_secret(out, &agent.secret_hex())?;
     let exchange = ExchangeClient::new(ctx.network, main, None)?;
     if let Err(e) = exchange.approve_agent(agent.address(), Some(name)).await {
-        let _ = std::fs::remove_file(out);
-        return Err(e).context("approveAgent failed (HL_SECRET_KEY must be the main wallet, not an agent)");
+        if approval_surely_failed(&e) {
+            let _ = std::fs::remove_file(out);
+            return Err(e).context("approveAgent failed (HL_SECRET_KEY must be the main wallet, not an agent)");
+        }
+        // The request may have reached the exchange and been applied (a lost response, a
+        // timeout, a 5xx): keep the key, or an approved agent (one that may have replaced the
+        // previous agent of this name) would be left without its key.
+        return Err(e).context(format!(
+            "approveAgent outcome unknown: agent {} may be approved. Its key is kept in {}. Check the \
+             API page of the Hyperliquid app before using it or retrying; if it is not listed, delete the file",
+            agent.address(),
+            out.display()
+        ));
     }
     println!("approved agent {name:?} = {} on {}", agent.address(), ctx.network);
     println!("agent key written to {} — set HL_SECRET_KEY to it for trading", out.display());
     Ok(())
+}
+
+/// Whether an `approveAgent` error proves the approval was not applied: the exchange answered
+/// with an error, the request was refused before processing (4xx), or it was never sent.
+fn approval_surely_failed(e: &hl_client::Error) -> bool {
+    use hl_client::Error;
+    match e {
+        Error::Rejected(_) | Error::Signing(_) | Error::InvalidInput(_) | Error::Msgpack(_) => true,
+        Error::Api { status, .. } => (400..500).contains(status),
+        // Transport errors, timeouts, 5xx and unreadable answers: it may have been applied.
+        _ => false,
+    }
 }
 
 fn write_secret(path: &Path, secret: &str) -> Result<()> {
@@ -221,4 +244,18 @@ fn write_secret(path: &Path, secret: &str) -> Result<()> {
         opts.open(path).with_context(|| format!("cannot create {} (it must not already exist)", path.display()))?;
     writeln!(f, "{secret}")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hl_client::Error;
+
+    #[test]
+    fn agent_key_is_dropped_only_when_approval_surely_failed() {
+        assert!(approval_surely_failed(&Error::Rejected("User or API Wallet does not exist".into())));
+        assert!(approval_surely_failed(&Error::Api { status: 422, body: String::new() }));
+        assert!(!approval_surely_failed(&Error::Api { status: 502, body: String::new() }));
+        assert!(!approval_surely_failed(&Error::Json(serde_json::from_str::<u8>("x").unwrap_err())));
+    }
 }
