@@ -139,12 +139,16 @@ impl Executor {
             asset: o.intent.asset,
             reason,
         };
+        let mid = q.mid();
+        // Reversal: close first, unless what is left to close is too small to trade on its own
+        // (e.g. a partially filled close); that remainder is folded into the opening order,
+        // otherwise it would be skipped as "reached" and the reversal would never proceed.
         let reversing = !position.is_zero() && !st.target.is_zero() && Side::of(st.target) != Side::of(position);
-        let step_target = if reversing { Decimal::ZERO } else { st.target };
+        let dust = position.abs() * mid < cfg.min_order_notional;
+        let step_target = if reversing && !dust { Decimal::ZERO } else { st.target };
         let delta = step_target - position;
         let side = Side::of(delta);
         let qty = asset.round_sz(delta.abs());
-        let mid = q.mid();
 
         let action = if qty.is_zero() || qty * mid < cfg.min_order_notional {
             working.first().map(|o| cancel(o, "target reached"))
@@ -303,6 +307,17 @@ mod tests {
             panic!()
         };
         assert_eq!((intent.side, intent.sz, intent.reduce_only), (Side::Sell, dec!(0.02), false));
+    }
+
+    #[test]
+    fn reversal_folds_a_too_small_remainder_into_the_opening_order() {
+        // A partially filled close left 0.0001 BTC (≈ $4.70, below the $11 minimum).
+        let mut e = exec();
+        e.set_target("BTC", dec!(-0.02), 0);
+        let ExecAction::Place { intent, .. } = e.plan(&btc(), dec!(0.0001), &[], quote(0), 0).unwrap() else {
+            panic!("a dust remainder must not stall the reversal")
+        };
+        assert_eq!((intent.side, intent.sz, intent.reduce_only), (Side::Sell, dec!(0.0201), false));
     }
 
     #[test]
