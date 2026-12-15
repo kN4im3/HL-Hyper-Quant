@@ -59,7 +59,8 @@ pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
                 maker_fee: p.maker_fee,
                 taker_fee: p.taker_fee,
             });
-            let engine = Engine::new(&cfg, sim, markets, audit, now);
+            let mut engine = Engine::new(&cfg, sim, markets, audit, now);
+            engine.add_asset_ids(universe.iter().map(|a| (a.coin.clone(), a.asset)));
             run_loop(&cfg, network, info, engine, Some(rx), None, &opts).await
         }
         Mode::Live => {
@@ -87,7 +88,8 @@ pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
             let mut perp_dexs = vec![String::new()];
             perp_dexs.extend(dexs);
             let hl = HlExchange { exchange, info: InfoClient::new(network)?, user, dexs: perp_dexs };
-            let engine = Engine::new(&cfg, hl, markets, audit, now);
+            let mut engine = Engine::new(&cfg, hl, markets, audit, now);
+            engine.add_asset_ids(universe.iter().map(|a| (a.coin.clone(), a.asset)));
             run_loop(&cfg, network, info, engine, None, Some(user), &opts).await
         }
     }

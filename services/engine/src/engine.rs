@@ -5,6 +5,7 @@
 //! takes the current time as an argument, so the integration tests drive it step by step with
 //! the simulator exactly as the live loop does with real data.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use hl_client::types::exchange::ActionStatus;
@@ -83,6 +84,9 @@ pub struct Engine<V: Venue> {
     pub exec: Executor,
     pub markets: Vec<Market>,
     pub equity: Option<Decimal>,
+    /// Asset ids of every coin the snapshot can contain, not only the configured markets, so
+    /// our own leftover orders in a market removed from the config can still be cancelled.
+    asset_ids: HashMap<String, u32>,
     audit: Audit,
     kill_policy: KillPolicy,
     timing: Timing,
@@ -93,6 +97,7 @@ pub struct Engine<V: Venue> {
 
 impl<V: Venue> Engine<V> {
     pub fn new(cfg: &Config, venue: V, markets: Vec<(MarketConfig, AssetInfo)>, audit: Audit, now: u64) -> Self {
+        let asset_ids = markets.iter().map(|(_, a)| (a.coin.clone(), a.asset)).collect();
         let markets = markets
             .into_iter()
             .map(|(m, asset)| Market {
@@ -116,6 +121,7 @@ impl<V: Venue> Engine<V> {
             exec: Executor::new(cfg.exec.clone()),
             markets,
             equity: None,
+            asset_ids,
             audit,
             kill_policy: cfg.kill_policy,
             timing: cfg.timing,
@@ -123,6 +129,27 @@ impl<V: Venue> Engine<V> {
             funding_hour: None,
             dead_man_ok: true,
         }
+    }
+
+    /// Register asset ids beyond the configured markets (the runner passes the whole universe).
+    pub fn add_asset_ids(&mut self, ids: impl IntoIterator<Item = (String, u32)>) {
+        self.asset_ids.extend(ids);
+    }
+
+    /// `(asset, cloid)` for each of our own orders in `orders`. Orders whose asset id is
+    /// unknown cannot be cancelled by cloid and are reported.
+    fn own_cancels(&self, orders: &[hl_oms::ExchangeOrder]) -> Vec<(u32, Cloid)> {
+        orders
+            .iter()
+            .filter_map(|o| o.cloid.filter(|c| self.oms.is_ours(c)).map(|c| (o, c)))
+            .filter_map(|(o, c)| match self.asset_ids.get(&o.coin) {
+                Some(a) => Some((*a, c)),
+                None => {
+                    error!(coin = %o.coin, oid = o.oid, "own order in an unknown market; cancel it manually");
+                    None
+                }
+            })
+            .collect()
     }
 
     fn index(&self, coin: &str) -> Option<usize> {
@@ -227,12 +254,7 @@ impl<V: Venue> Engine<V> {
     pub async fn start(&mut self, now: u64) -> anyhow::Result<()> {
         let snap = self.venue.snapshot().await?;
         self.oms.adopt_snapshot(&snap);
-        let leftovers: Vec<_> = snap
-            .open_orders
-            .iter()
-            .filter(|o| o.cloid.is_some_and(|c| self.oms.is_ours(&c)))
-            .filter_map(|o| Some((self.markets[self.index(&o.coin)?].asset.asset, o.cloid?)))
-            .collect();
+        let leftovers = self.own_cancels(&snap.open_orders);
         if !leftovers.is_empty() {
             warn!(count = leftovers.len(), "cancelling orders left by a previous run");
             self.venue.cancel(&leftovers).await?;
@@ -388,11 +410,7 @@ impl<V: Venue> Engine<V> {
             }
         };
         let report = self.oms.reconcile(&snap, now, self.timing.reconcile_grace_ms);
-        let orphans: Vec<(u32, Cloid)> = report
-            .orphan_orders
-            .iter()
-            .filter_map(|o| Some((self.markets[self.index(&o.coin)?].asset.asset, o.cloid?)))
-            .collect();
+        let orphans = self.own_cancels(&report.orphan_orders);
         if !orphans.is_empty() {
             if let Err(e) = self.venue.cancel(&orphans).await {
                 warn!(error = %e, "cancelling orphan orders failed");

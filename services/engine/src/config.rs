@@ -178,6 +178,10 @@ impl Config {
             if m.notional > self.risk.max_position_notional {
                 bail!("{}: notional {} exceeds risk.max_position_notional", m.coin, m.notional);
             }
+            // Entries and the opening half of a reversal are single orders of up to `notional`.
+            if m.notional > self.risk.max_order_notional {
+                bail!("{}: notional {} exceeds risk.max_order_notional", m.coin, m.notional);
+            }
         }
         let mut coins: Vec<&str> = self.markets.iter().map(|m| m.coin.as_str()).collect();
         coins.sort_unstable();

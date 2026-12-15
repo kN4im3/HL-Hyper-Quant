@@ -8,6 +8,9 @@
 //!    IOC limited to `max_cross_slippage_bps` beyond the touch.
 //!
 //! It waits while an order is pending (sent but not acknowledged) so it never stacks orders.
+//! A reversal (long → short or back) is done in two steps: first close the position with a
+//! reduce-only order, then open the other side. No single order is larger than one side's
+//! target, so each fits the same order-size limit as an ordinary entry.
 
 use std::collections::HashMap;
 
@@ -136,7 +139,9 @@ impl Executor {
             asset: o.intent.asset,
             reason,
         };
-        let delta = st.target - position;
+        let reversing = !position.is_zero() && !st.target.is_zero() && Side::of(st.target) != Side::of(position);
+        let step_target = if reversing { Decimal::ZERO } else { st.target };
+        let delta = step_target - position;
         let side = Side::of(delta);
         let qty = asset.round_sz(delta.abs());
         let mid = q.mid();
@@ -289,10 +294,15 @@ mod tests {
         let ExecAction::Place { intent, .. } = e.plan(&btc(), dec!(0.02), &[], quote(0), 0).unwrap() else { panic!() };
         assert_eq!((intent.side, intent.px, intent.reduce_only), (Side::Sell, dec!(47001), true));
 
+        // Reversal: close first (reduce-only), then open the other side once flat.
         let mut e = exec();
         e.set_target("BTC", dec!(-0.02), 0);
         let ExecAction::Place { intent, .. } = e.plan(&btc(), dec!(0.02), &[], quote(0), 0).unwrap() else { panic!() };
-        assert_eq!((intent.sz, intent.reduce_only), (dec!(0.04), false));
+        assert_eq!((intent.side, intent.sz, intent.reduce_only), (Side::Sell, dec!(0.02), true));
+        let ExecAction::Place { intent, .. } = e.plan(&btc(), dec!(0), &[], quote(2_000), 2_000).unwrap() else {
+            panic!()
+        };
+        assert_eq!((intent.side, intent.sz, intent.reduce_only), (Side::Sell, dec!(0.02), false));
     }
 
     #[test]

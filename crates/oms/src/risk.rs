@@ -167,8 +167,10 @@ impl RiskEngine {
             if gross > self.cfg.max_gross_notional {
                 return Err(RiskReject::GrossLimit { notional: gross.round_dp(2) });
             }
-            // Funding: longs pay when the rate is positive, shorts when it is negative.
-            let grows = after.abs() > (c.position + c.working).abs();
+            // Funding: longs pay when the rate is positive, shorts when it is negative. Check any
+            // order that grows the position or flips it to the other side.
+            let before = c.position + c.working;
+            let grows = after.abs() > before.abs() || after * before < Decimal::ZERO;
             if let (Some(max_apr), Some(rate), true) = (self.cfg.max_adverse_funding_apr_pct, c.funding_rate, grows) {
                 let pays =
                     (after > Decimal::ZERO && rate > Decimal::ZERO) || (after < Decimal::ZERO && rate < Decimal::ZERO);
@@ -304,6 +306,12 @@ mod tests {
         // Covering an existing short shrinks it: allowed even though shorts pay.
         let short = OrderCheck { position: dec!(-5), ..c };
         assert_eq!(r.check_order(&order(Side::Buy, dec!(99.9), dec!(1)), &short), Ok(()));
+        // Flipping a long into an equal short does not grow |position| but opens the paying side.
+        let long = OrderCheck { position: dec!(1), ..c };
+        assert!(matches!(
+            r.check_order(&order(Side::Sell, dec!(100.1), dec!(2)), &long),
+            Err(RiskReject::AdverseFunding { .. })
+        ));
     }
 
     #[test]

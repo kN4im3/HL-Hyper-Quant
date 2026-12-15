@@ -435,3 +435,59 @@ async fn cancel_only_kill_cancels_and_never_trades_back_a_racing_fill() {
     assert!(h.engine.venue.snapshot().await.unwrap().open_orders.is_empty());
     assert_eq!(h.position(), dec!(0));
 }
+
+#[tokio::test]
+async fn reversal_closes_then_opens_within_the_order_limit() {
+    // max_order_notional is 1500 and notional 1000: a one-shot $2000 reversal would be rejected.
+    let mut h = Harness::new();
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.quote(dec!(109.9), dec!(110.1));
+    h.engine.start(h.now).await.unwrap();
+    h.bar(6, dec!(110));
+    h.tick(1000).await;
+    h.quote(dec!(109.5), dec!(109.8));
+    assert_eq!(h.position(), dec!(9.0909));
+
+    // Close 95 breaks both the exit low and the 5-bar entry low (99): long → short.
+    h.quote(dec!(94.9), dec!(95.1));
+    h.bar(7, dec!(95));
+    assert_eq!(h.engine.markets[0].exposure, dec!(-1));
+    h.tick(1000).await;
+    let w = h.engine.oms.working_orders("BTC");
+    assert!(w.len() == 1 && w[0].intent.reduce_only && w[0].intent.sz == dec!(9.0909), "close first: {w:?}");
+    h.quote(dec!(95.2), dec!(95.4));
+    assert_eq!(h.position(), dec!(0));
+
+    h.tick(2000).await;
+    let w = h.engine.oms.working_orders("BTC");
+    assert!(w.len() == 1 && !w[0].intent.reduce_only && w[0].intent.side == hl_oms::Side::Sell, "then open: {w:?}");
+    h.quote(dec!(95.5), dec!(95.7));
+    assert_eq!(h.position(), dec!(-10.52631), "short $1000 at the signal price 95");
+}
+
+#[tokio::test]
+async fn start_cancels_own_leftovers_in_markets_no_longer_configured() {
+    let mut h = Harness::new();
+    // A previous run of this engine (same name → same cloid tag) left an ETH order; ETH is
+    // no longer in the config.
+    let ours = hl_oms::CloidGen::new("test", 1).next_cloid();
+    let manual = hl_oms::CloidGen::new("someone-else", 1).next_cloid();
+    h.engine.venue.on_quote("ETH", Quote { bid: dec!(2000), ask: dec!(2001), recv_ms: h.now }, h.now);
+    let eth = |side| hl_oms::OrderIntent {
+        coin: "ETH".into(),
+        asset: 1,
+        side,
+        px: dec!(1900),
+        sz: dec!(0.01),
+        tif: hl_client::types::exchange::Tif::Alo,
+        reduce_only: false,
+    };
+    h.engine.venue.place(&[(ours, eth(hl_oms::Side::Buy)), (manual, eth(hl_oms::Side::Buy))]).await.unwrap();
+    h.engine.add_asset_ids([("ETH".to_string(), 1)]);
+    h.quote(dec!(99.9), dec!(100.1));
+    h.engine.start(h.now).await.unwrap();
+    let left: Vec<_> = h.engine.venue.snapshot().await.unwrap().open_orders.into_iter().map(|o| o.cloid).collect();
+    assert_eq!(left, [Some(manual)], "ours cancelled, manual order left alone");
+}
