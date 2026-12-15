@@ -371,8 +371,9 @@ impl<V: Venue> Engine<V> {
 
     /// Worst-case exposure in every coin of the account other than market `i`'s, USD: the gross
     /// limit is account-wide, so positions the engine does not trade (manual trades, markets
-    /// removed from the config) count too. Configured markets are valued at the live price,
-    /// others at the exchange mark from the latest snapshot. `Err(coin)` if one cannot be valued.
+    /// removed from the config) and open orders it does not manage count too. Configured markets
+    /// are valued at the live price, others at the exchange mark from the latest snapshot, or
+    /// else at the highest limit price of their open orders. `Err(coin)` if one cannot be valued.
     fn gross_other(&self, i: usize) -> Result<Decimal, String> {
         let own = self.markets[i].coin();
         let mut total = Decimal::ZERO;
@@ -386,7 +387,8 @@ impl<V: Venue> Engine<V> {
                 .iter()
                 .find(|m| m.coin() == coin)
                 .and_then(Market::price)
-                .or_else(|| self.account_marks.get(&coin).copied());
+                .or_else(|| self.account_marks.get(&coin).copied())
+                .or_else(|| Some(self.oms.external_orders(&coin).max_px).filter(|p| *p > Decimal::ZERO));
             match px {
                 Some(px) => total += qty * px,
                 None => return Err(coin),
@@ -399,10 +401,12 @@ impl<V: Venue> Engine<V> {
         let m = &self.markets[i];
         let coin = m.coin().to_owned();
         let (buys, sells) = self.oms.working_by_side(&coin);
+        // Unmanaged orders in this coin may fill too: count them like ours.
+        let ext = self.oms.external_orders(&coin);
         let check = OrderCheck {
             quote: m.quote,
             position: self.oms.effective_position(&coin),
-            working: if intent.side.is_buy() { buys } else { -sells },
+            working: if intent.side.is_buy() { buys + ext.buy } else { -(sells + ext.sell) },
             gross_other: self.gross_other(i),
             funding_rate: m.funding,
             now,

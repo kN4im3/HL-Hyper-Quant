@@ -31,6 +31,32 @@ pub struct Oms {
     /// Per coin: the exchange time of the snapshot whose position was last adopted. Fills at or
     /// before it are inside that position (e.g. replayed after a WebSocket outage).
     coin_cutoff: HashMap<String, u64>,
+    /// Open orders on the account that the OMS does not manage (manual, another engine, or our
+    /// orphans awaiting cancel), per coin, as of the latest snapshot. They could fill at any
+    /// time, so account-wide limits reserve room for them.
+    external: HashMap<String, ExternalOrders>,
+}
+
+/// Remaining size of unmanaged open orders in one coin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExternalOrders {
+    pub buy: Decimal,
+    pub sell: Decimal,
+    /// Highest limit price among them: values them if the coin has no other price.
+    pub max_px: Decimal,
+}
+
+fn external_orders<'a>(orders: impl Iterator<Item = &'a ExchangeOrder>) -> HashMap<String, ExternalOrders> {
+    let mut out: HashMap<String, ExternalOrders> = HashMap::new();
+    for o in orders {
+        let e = out.entry(o.coin.clone()).or_default();
+        match o.side {
+            crate::Side::Buy => e.buy += o.remaining_sz,
+            crate::Side::Sell => e.sell += o.remaining_sz,
+        }
+        e.max_px = e.max_px.max(o.px);
+    }
+    out
 }
 
 /// What a reconciliation found and did.
@@ -75,6 +101,7 @@ impl Oms {
             fill_cutoff: HashMap::new(),
             default_cutoff: None,
             coin_cutoff: HashMap::new(),
+            external: HashMap::new(),
         }
     }
 
@@ -123,16 +150,23 @@ impl Oms {
         )
     }
 
-    /// Largest absolute position `coin` can reach with what is working now: any subset of the
-    /// working orders may fill, so a pending reduction is never assumed to have happened.
+    /// Unmanaged open orders in `coin` as of the latest snapshot.
+    pub fn external_orders(&self, coin: &str) -> ExternalOrders {
+        self.external.get(coin).copied().unwrap_or_default()
+    }
+
+    /// Largest absolute position `coin` can reach with what is working now, ours and unmanaged
+    /// orders alike: any subset of them may fill, so a pending reduction is never assumed to
+    /// have happened.
     pub fn worst_case_exposure(&self, coin: &str) -> Decimal {
         let pos = self.effective_position(coin);
         let (buy, sell) = self.working_by_side(coin);
-        pos.abs().max((pos + buy).abs()).max((pos - sell).abs())
+        let ext = self.external_orders(coin);
+        pos.abs().max((pos + buy + ext.buy).abs()).max((pos - sell - ext.sell).abs())
     }
 
-    /// Every coin with a position, a working order or a reported fill not yet confirmed
-    /// (e.g. an IOC that filled on placement), configured or not.
+    /// Every coin with a position, a working order, a reported fill not yet confirmed (e.g. an
+    /// IOC that filled on placement) or an unmanaged open order, configured or not.
     pub fn exposed_coins(&self) -> HashSet<String> {
         self.positions
             .iter()
@@ -144,6 +178,7 @@ impl Oms {
                     .filter(|o| o.status.is_working() || !o.signed_unconfirmed().is_zero())
                     .map(|o| o.intent.coin.clone()),
             )
+            .chain(self.external.keys().cloned())
             .collect()
     }
 
@@ -163,6 +198,8 @@ impl Oms {
         self.suspect.clear();
         self.fill_cutoff = snap.as_of.clone();
         self.default_cutoff = Some(snap.time);
+        // Nothing is ours yet: every open order is unmanaged.
+        self.external = external_orders(snap.open_orders.iter());
     }
 
     /// True if a fill is already reflected in a position adopted from the exchange, at startup
@@ -390,6 +427,7 @@ impl Oms {
                 _ => report.foreign_orders.push(ex.clone()),
             }
         }
+        self.external = external_orders(report.foreign_orders.iter().chain(&report.orphan_orders));
 
         // Positions.
         let coins: HashSet<String> = self.positions.keys().chain(snap.positions.keys()).cloned().collect();
@@ -591,6 +629,35 @@ mod tests {
         // A genuinely new fill still counts.
         assert!(m.on_fill(&fill(2, 32_000), 32_000));
         assert_eq!(m.position("BTC"), dec!(2));
+    }
+
+    #[test]
+    fn unmanaged_open_orders_reserve_exposure_until_they_are_gone() {
+        let manual = |oid: u64, side: Side, sz: Decimal, px: Decimal| ExchangeOrder {
+            coin: "ETH".into(),
+            side,
+            px,
+            remaining_sz: sz,
+            orig_sz: sz,
+            oid,
+            cloid: Some(CloidGen::new("someone-else", 1).next_cloid()),
+        };
+        let mut m = oms();
+        m.adopt_snapshot(&snap(&[], vec![manual(1, Side::Buy, dec!(15), dec!(90))]));
+        assert!(m.exposed_coins().contains("ETH"));
+        assert_eq!(m.worst_case_exposure("ETH"), dec!(15));
+        assert_eq!(m.external_orders("ETH").max_px, dec!(90));
+
+        // Reconcile: a long of 5 plus a resting manual sell of 20 → worst case short 15.
+        m.reconcile(&snap(&[("ETH", dec!(5))], vec![manual(2, Side::Sell, dec!(20), dec!(110))]), 0, 0);
+        m.reconcile(&snap(&[("ETH", dec!(5))], vec![manual(2, Side::Sell, dec!(20), dec!(110))]), 1, 0);
+        assert_eq!(m.position("ETH"), dec!(5));
+        assert_eq!(m.worst_case_exposure("ETH"), dec!(15));
+
+        // Gone from the book: nothing reserved any more.
+        m.reconcile(&snap(&[("ETH", dec!(5))], vec![]), 2, 0);
+        assert_eq!(m.external_orders("ETH"), ExternalOrders::default());
+        assert_eq!(m.worst_case_exposure("ETH"), dec!(5));
     }
 
     #[test]

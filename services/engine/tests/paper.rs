@@ -611,3 +611,33 @@ async fn start_refuses_to_trade_while_a_leftover_order_is_still_open() {
     assert!(err.to_string().contains("still open"), "{err}");
     assert!(!e.is_started(), "no trading while risk cannot see the leftover order");
 }
+
+/// A flat account with a manual ETH buy resting below the market (ETH is not configured), then
+/// a BTC breakout asks for a $1000 long under a $2000 gross limit. Returns whether it went out.
+async fn breakout_with_resting_manual_eth_buy(eth: Decimal) -> bool {
+    let sim = sim();
+    sim.on_quote("ETH", Quote { bid: dec!(100), ask: dec!(100.1), recv_ms: 0 }, 0);
+    let manual = hl_oms::OrderIntent {
+        coin: "ETH".into(),
+        asset: 1,
+        side: hl_oms::Side::Buy,
+        px: dec!(90),
+        sz: eth,
+        tif: hl_client::types::exchange::Tif::Alo,
+        reduce_only: false,
+    };
+    sim.place(&[(hl_oms::CloidGen::new("manual", 1).next_cloid(), manual)]).await.unwrap();
+
+    let mut e = engine_with(sim);
+    let mut now = 0;
+    resting_order(&mut e, &mut now).await;
+    assert_eq!(e.oms.position("ETH"), dec!(0));
+    assert_eq!(e.venue.snapshot().await.unwrap().open_orders.iter().filter(|o| o.coin == "ETH").count(), 1);
+    !e.oms.working_orders("BTC").is_empty()
+}
+
+#[tokio::test]
+async fn gross_limit_reserves_room_for_resting_orders_the_engine_does_not_manage() {
+    assert!(breakout_with_resting_manual_eth_buy(dec!(1)).await, "$90 ETH bid + $1000 BTC fits under $2000");
+    assert!(!breakout_with_resting_manual_eth_buy(dec!(16.7)).await, "$1503 ETH bid + $1000 BTC does not");
+}
