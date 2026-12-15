@@ -197,6 +197,9 @@ pub struct AccountSnapshot {
     /// Signed size per coin; flat coins may be absent.
     pub positions: HashMap<String, Decimal>,
     pub open_orders: Vec<ExchangeOrder>,
+    /// Exchange time each perp DEX's state was read at (`""` = default DEX). Fills at or before
+    /// it are already included in `positions`. DEXs missing here fall back to `time`.
+    pub as_of: HashMap<String, u64>,
 }
 
 /// Best bid / ask with the local time it was received.

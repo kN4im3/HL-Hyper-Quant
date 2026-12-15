@@ -226,7 +226,7 @@ impl<V: Venue> Engine<V> {
     /// Read the account, take over its positions, clean up our leftover orders, then trade.
     pub async fn start(&mut self, now: u64) -> anyhow::Result<()> {
         let snap = self.venue.snapshot().await?;
-        self.oms.adopt_positions(&snap.positions);
+        self.oms.adopt_snapshot(&snap);
         let leftovers: Vec<_> = snap
             .open_orders
             .iter()
@@ -462,8 +462,27 @@ impl<V: Venue> Engine<V> {
         for (cloid, asset, coin) in working {
             self.cancel(cloid, asset, &coin, "shutdown", now).await;
         }
-        if let Err(e) = self.venue.schedule_cancel(None).await {
-            warn!(error = %e, "clearing dead-man switch failed");
+        // Disarm the dead-man switch only once the exchange confirms none of our orders rest.
+        // Otherwise leave it armed: the exchange then cancels them (and any other open orders on
+        // the account) at the deadline, instead of leaving them on the book unattended.
+        match self.venue.snapshot().await {
+            Ok(snap) => {
+                let ours = snap.open_orders.iter().filter(|o| o.cloid.is_some_and(|c| self.oms.is_ours(&c))).count();
+                if ours == 0 {
+                    if let Err(e) = self.venue.schedule_cancel(None).await {
+                        warn!(error = %e, "clearing dead-man switch failed");
+                    }
+                } else {
+                    error!(
+                        orders = ours,
+                        "our orders are still open after shutdown cancels; leaving the dead-man switch armed so the exchange cancels them"
+                    );
+                    self.audit.log(now, "shutdown_orders_left", json!({"orders": ours}));
+                }
+            }
+            Err(e) => {
+                error!(error = %e, "cannot confirm orders are gone; leaving the dead-man switch armed");
+            }
         }
         let status = self.status(now);
         info!(%status, "engine stopped (positions are kept)");

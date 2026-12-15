@@ -285,3 +285,108 @@ async fn restart_adopts_positions_and_cancels_own_leftovers() {
     assert!(engine2.venue.snapshot().await.unwrap().open_orders.is_empty(), "own leftover order cancelled");
     drop(events);
 }
+
+/// The simulator, except every cancel request fails (as if the network dropped it).
+struct CancelsFail(SimExchange);
+
+impl ExchangeApi for CancelsFail {
+    async fn place(
+        &self,
+        orders: &[(hl_client::Cloid, hl_oms::OrderIntent)],
+    ) -> hl_client::Result<Vec<hl_client::types::exchange::ActionStatus>> {
+        self.0.place(orders).await
+    }
+    async fn cancel(
+        &self,
+        _: &[(u32, hl_client::Cloid)],
+    ) -> hl_client::Result<Vec<hl_client::types::exchange::ActionStatus>> {
+        Err(hl_client::Error::Rejected("connection reset".into()))
+    }
+    async fn schedule_cancel(&self, at_ms: Option<u64>) -> hl_client::Result<()> {
+        self.0.schedule_cancel(at_ms).await
+    }
+    async fn snapshot(&self) -> hl_client::Result<hl_oms::AccountSnapshot> {
+        self.0.snapshot().await
+    }
+}
+
+impl hl_engine::engine::Venue for CancelsFail {
+    fn on_quote(&self, coin: &str, quote: Quote, exch_time: u64) {
+        self.0.on_quote(coin, quote, exch_time);
+    }
+    fn on_time(&self, now: u64) {
+        self.0.set_time(now);
+    }
+}
+
+async fn resting_order<V: hl_engine::engine::Venue>(engine: &mut Engine<V>, now: &mut u64) {
+    for i in 0..6 {
+        let t = T0 + i * H;
+        let bar = Bar {
+            open_time: t,
+            close_time: t + H - 1,
+            open: dec!(100),
+            high: dec!(101),
+            low: dec!(99),
+            close: dec!(100),
+            volume: dec!(1),
+        };
+        engine.on_bar("BTC", &bar, t + H);
+    }
+    *now = T0 + 7 * H + 3_000;
+    engine.on_quote("BTC", Quote { bid: dec!(109.9), ask: dec!(110.1), recv_ms: *now }, *now);
+    engine.start(*now).await.unwrap();
+    let t = T0 + 6 * H;
+    let bar = Bar {
+        open_time: t,
+        close_time: t + H - 1,
+        open: dec!(110),
+        high: dec!(111),
+        low: dec!(109),
+        close: dec!(110),
+        volume: dec!(1),
+    };
+    engine.on_bar("BTC", &bar, *now);
+    *now += 1_000;
+    engine.tick(*now).await;
+    engine.heartbeat(*now).await;
+}
+
+fn engine_with<V: hl_engine::engine::Venue>(venue: V) -> Engine<V> {
+    let cfg: Config = toml::from_str(CONFIG).unwrap();
+    let asset = AssetInfo {
+        coin: "BTC".into(),
+        asset: 0,
+        sz_decimals: 5,
+        max_leverage: 40,
+        only_isolated: false,
+        is_delisted: false,
+        kind: AssetKind::Perp { dex: String::new() },
+    };
+    Engine::new(&cfg, venue, vec![(cfg.markets[0].clone(), asset)], Audit::null(), T0)
+}
+
+fn sim() -> SimExchange {
+    SimExchange::new(SimConfig { initial_equity: dec!(10000), maker_fee: dec!(0.00015), taker_fee: dec!(0.00045) }).0
+}
+
+#[tokio::test]
+async fn shutdown_disarms_dead_man_only_when_orders_are_gone() {
+    // Cancels work: orders gone, switch cleared.
+    let mut e = engine_with(sim());
+    let mut now = 0;
+    resting_order(&mut e, &mut now).await;
+    assert_eq!(e.venue.snapshot().await.unwrap().open_orders.len(), 1);
+    assert!(e.venue.scheduled_cancel().is_some());
+    e.shutdown(now + 1_000).await;
+    assert!(e.venue.snapshot().await.unwrap().open_orders.is_empty());
+    assert_eq!(e.venue.scheduled_cancel(), None);
+
+    // Cancels fail: the order is still resting, so the switch must stay armed.
+    let mut e = engine_with(CancelsFail(sim()));
+    let mut now = 0;
+    resting_order(&mut e, &mut now).await;
+    e.shutdown(now + 1_000).await;
+    assert_eq!(e.venue.0.snapshot().await.unwrap().open_orders.len(), 1);
+    assert!(e.venue.0.scheduled_cancel().is_some(), "exchange will still cancel it at the deadline");
+}

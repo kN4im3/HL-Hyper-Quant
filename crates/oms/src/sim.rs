@@ -130,6 +130,11 @@ impl SimExchange {
         st.funding += paid;
     }
 
+    /// Pending dead-man switch deadline, if armed.
+    pub fn scheduled_cancel(&self) -> Option<u64> {
+        self.lock().scheduled_cancel
+    }
+
     pub fn stats(&self) -> SimStats {
         let st = self.lock();
         SimStats { equity: equity(&st), cash: st.cash, fees: st.fees, funding: st.funding, fills: st.next_tid - 1 }
@@ -288,6 +293,7 @@ impl ExchangeApi for SimExchange {
                     cloid: Some(o.cloid),
                 })
                 .collect(),
+            as_of: HashMap::new(),
         })
     }
 }

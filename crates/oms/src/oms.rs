@@ -25,6 +25,9 @@ pub struct Oms {
     seen_order: VecDeque<u64>,
     /// Exchange position seen at the previous reconcile while it disagreed with ours.
     suspect: HashMap<String, Decimal>,
+    /// Fills at or before these times are already in the adopted positions: per DEX, plus a default.
+    fill_cutoff: HashMap<String, u64>,
+    default_cutoff: Option<u64>,
 }
 
 /// What a reconciliation found and did.
@@ -41,6 +44,9 @@ pub struct ReconcileReport {
     pub suspect_positions: Vec<(String, Decimal, Decimal)>,
     /// Disagreements that persisted and were resolved by adopting the exchange value.
     pub adopted_positions: Vec<(String, Decimal, Decimal)>,
+    /// Cancels that were never confirmed while the order is still on the book: reopened so the
+    /// executor can act (and cancel again if it still wants to).
+    pub reopened_cancels: Vec<Cloid>,
 }
 
 impl ReconcileReport {
@@ -49,6 +55,7 @@ impl ReconcileReport {
             && self.orphan_orders.is_empty()
             && self.suspect_positions.is_empty()
             && self.adopted_positions.is_empty()
+            && self.reopened_cancels.is_empty()
     }
 }
 
@@ -62,6 +69,8 @@ impl Oms {
             seen_tids: HashSet::new(),
             seen_order: VecDeque::new(),
             suspect: HashMap::new(),
+            fill_cutoff: HashMap::new(),
+            default_cutoff: None,
         }
     }
 
@@ -106,9 +115,21 @@ impl Oms {
 
     /// Take the exchange's positions as ours. Used once at startup, before any order is sent,
     /// so a restart picks up where the previous run left off instead of trading from zero.
-    pub fn adopt_positions(&mut self, positions: &HashMap<String, Decimal>) {
-        self.positions = positions.iter().filter(|(_, q)| !q.is_zero()).map(|(c, q)| (c.clone(), *q)).collect();
+    ///
+    /// Fill messages can still be queued from before the snapshot (for example from an order
+    /// left by the previous run); those with a time at or before the snapshot's are already in
+    /// these positions, so [`Oms::on_fill`] records them as seen without applying them again.
+    pub fn adopt_snapshot(&mut self, snap: &AccountSnapshot) {
+        self.positions = snap.positions.iter().filter(|(_, q)| !q.is_zero()).map(|(c, q)| (c.clone(), *q)).collect();
         self.suspect.clear();
+        self.fill_cutoff = snap.as_of.clone();
+        self.default_cutoff = Some(snap.time);
+    }
+
+    /// True if a fill is already reflected in the positions adopted at startup.
+    fn before_snapshot(&self, f: &Fill) -> bool {
+        let dex = f.coin.split_once(':').map_or("", |(d, _)| d);
+        self.fill_cutoff.get(dex).copied().or(self.default_cutoff).is_some_and(|cutoff| f.time <= cutoff)
     }
 
     /// Register a new order before sending it.
@@ -237,7 +258,8 @@ impl Oms {
         }
     }
 
-    /// Apply a fill. Returns false for a duplicate (same trade id seen before).
+    /// Apply a fill. Returns false if it was not applied: a duplicate (same trade id seen
+    /// before), or a fill already included in the positions adopted at startup.
     pub fn on_fill(&mut self, f: &Fill, now: u64) -> bool {
         if !self.seen_tids.insert(f.tid) {
             return false;
@@ -247,6 +269,9 @@ impl Oms {
             if let Some(old) = self.seen_order.pop_front() {
                 self.seen_tids.remove(&old);
             }
+        }
+        if self.before_snapshot(f) {
+            return false;
         }
         *self.positions.entry(f.coin.clone()).or_default() += f.side.sign() * f.sz;
         if let Some(cloid) = self.lookup(f.cloid, f.oid) {
@@ -287,6 +312,14 @@ impl Oms {
                         o.reported_filled = o.reported_filled.max(reported);
                         if o.status == OrderStatus::PendingNew {
                             o.status = OrderStatus::Open;
+                        } else if o.status == OrderStatus::PendingCancel && now.saturating_sub(o.updated_ms) >= grace_ms
+                        {
+                            // The cancel never took effect (lost request or error) and the order
+                            // still rests. Make it actionable again instead of waiting forever.
+                            o.status = OrderStatus::Open;
+                            o.note = Some("cancel not confirmed; still open at reconcile".into());
+                            o.updated_ms = now;
+                            report.reopened_cancels.push(cloid);
                         }
                     }
                 }
@@ -470,7 +503,61 @@ mod tests {
             equity: dec!(1000),
             positions: positions.iter().map(|(c, q)| (c.to_string(), *q)).collect(),
             open_orders: orders,
+            as_of: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn unconfirmed_cancel_is_reopened_after_grace() {
+        let mut m = oms();
+        let o = m.create(intent(Side::Buy, dec!(1)), 0);
+        m.on_place_result(o.cloid, &ActionStatus::Resting { oid: 1, cloid: None }, 0);
+        // The cancel request is lost: the order stays PendingCancel and still rests.
+        m.mark_cancel_requested(o.cloid, 1_000);
+        let ex = ExchangeOrder {
+            coin: "BTC".into(),
+            side: Side::Buy,
+            px: dec!(100),
+            remaining_sz: dec!(1),
+            orig_sz: dec!(1),
+            oid: 1,
+            cloid: Some(o.cloid),
+        };
+        let r = m.reconcile(&snap(&[], vec![ex.clone()]), 3_000, 5_000);
+        assert!(r.reopened_cancels.is_empty(), "within grace: the cancel may still land");
+        assert_eq!(m.order(&o.cloid).unwrap().status, OrderStatus::PendingCancel);
+        let r = m.reconcile(&snap(&[], vec![ex]), 7_000, 5_000);
+        assert_eq!(r.reopened_cancels, vec![o.cloid]);
+        assert_eq!(m.order(&o.cloid).unwrap().status, OrderStatus::Open);
+    }
+
+    #[test]
+    fn fills_already_in_the_startup_snapshot_are_not_applied_twice() {
+        let mut m = oms();
+        let mut s = snap(&[("BTC", dec!(2)), ("xyz:NVDA", dec!(5))], vec![]);
+        s.time = 1_000;
+        s.as_of.insert("xyz".into(), 2_000);
+        m.adopt_snapshot(&s);
+        let f = |coin: &str, tid: u64, time: u64| Fill {
+            coin: coin.into(),
+            side: Side::Buy,
+            px: dec!(100),
+            sz: dec!(1),
+            fee: dec!(0),
+            time,
+            oid: 99,
+            cloid: None,
+            tid,
+            crossed: false,
+        };
+        // Queued from before the snapshot: already counted.
+        assert!(!m.on_fill(&f("BTC", 1, 900), 3_000));
+        assert!(!m.on_fill(&f("xyz:NVDA", 2, 1_500), 3_000), "per-DEX snapshot time");
+        assert_eq!((m.position("BTC"), m.position("xyz:NVDA")), (dec!(2), dec!(5)));
+        // After the snapshot: applied.
+        assert!(m.on_fill(&f("BTC", 3, 1_001), 3_000));
+        assert!(m.on_fill(&f("xyz:NVDA", 4, 2_001), 3_000));
+        assert_eq!((m.position("BTC"), m.position("xyz:NVDA")), (dec!(3), dec!(6)));
     }
 
     #[test]

@@ -65,6 +65,7 @@ impl ExchangeApi for HlExchange {
         let mut snap = AccountSnapshot { time: hl_client::nonce::now_ms(), ..Default::default() };
         for dex in &self.dexs {
             let state = self.info.clearinghouse_state(self.user, dex).await?;
+            snap.as_of.insert(dex.clone(), state.time.unwrap_or(snap.time));
             snap.equity += state.margin_summary.account_value;
             for p in state.asset_positions {
                 if !p.position.szi.is_zero() {
