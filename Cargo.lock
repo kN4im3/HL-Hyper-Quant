@@ -602,6 +602,7 @@ name = "hl-oms"
 version = "0.1.0"
 dependencies = [
  "hl-client",
+ "reqwest",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

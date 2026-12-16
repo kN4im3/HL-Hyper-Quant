@@ -61,9 +61,15 @@ impl ExchangeApi for HlExchange {
         self.exchange.schedule_cancel(at_ms).await
     }
 
+    /// Open orders are read **before** positions (two requests, not one consistent read). An
+    /// order that fills in between then shows both as resting and in the position: counted
+    /// twice, which errs on the safe side (its reservation is kept and the position mismatch
+    /// holds new orders until explained). The other order would show it in neither, and
+    /// reconcile would release its reservation as if it had never filled.
     async fn snapshot(&self) -> Result<AccountSnapshot> {
         let mut snap = AccountSnapshot { time: hl_client::nonce::now_ms(), ..Default::default() };
         for dex in &self.dexs {
+            let open_orders = self.info.open_orders(self.user, dex).await?;
             let state = self.info.clearinghouse_state(self.user, dex).await?;
             snap.as_of.insert(dex.clone(), state.time.unwrap_or(snap.time));
             snap.equity += state.margin_summary.account_value;
@@ -76,7 +82,7 @@ impl ExchangeApi for HlExchange {
                     snap.positions.insert(p.coin, p.szi);
                 }
             }
-            for o in self.info.open_orders(self.user, dex).await? {
+            for o in open_orders {
                 snap.open_orders.push(ExchangeOrder {
                     side: o.side.into(),
                     px: o.limit_px,

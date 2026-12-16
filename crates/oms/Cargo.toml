@@ -17,6 +17,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 rust_decimal_macros.workspace = true
+reqwest.workspace = true
 
 [lints]
 workspace = true

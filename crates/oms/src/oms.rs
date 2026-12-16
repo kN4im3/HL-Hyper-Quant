@@ -711,6 +711,27 @@ mod tests {
     }
 
     #[test]
+    fn an_order_counted_both_resting_and_filled_keeps_its_reservation_and_holds_the_coin() {
+        // Orders are read before positions: an order filling in between appears in both.
+        let mut m = oms();
+        let o = m.create(intent(Side::Buy, dec!(1)), 0);
+        m.on_place_result(o.cloid, &ActionStatus::Resting { oid: 9, cloid: None }, 0);
+        let resting = ExchangeOrder {
+            coin: "BTC".into(),
+            side: Side::Buy,
+            px: dec!(100),
+            remaining_sz: dec!(1),
+            orig_sz: dec!(1),
+            oid: 9,
+            cloid: Some(o.cloid),
+        };
+        m.reconcile(&snap(&[("BTC", dec!(1))], vec![resting]), 1, 15_000);
+        assert_eq!(m.working_by_side("BTC"), (dec!(1), dec!(0)), "reservation kept");
+        assert!(m.position_unsettled("BTC"), "nothing new until the fill is explained");
+        assert_eq!(m.worst_case_exposure("BTC"), dec!(2), "both counted: errs on the safe side");
+    }
+
+    #[test]
     fn unexplained_exchange_position_blocks_until_its_fill_arrives() {
         let mut m = oms();
         let o = m.create(intent(Side::Buy, dec!(2)), 0);
