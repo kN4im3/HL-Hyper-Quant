@@ -63,7 +63,7 @@ async fn records_stream_into_all_tables() {
     let (tx, rx) = mpsc::channel(100);
     let task = tokio::spawn(record_stream("ws-test".into(), rx, sinks.clone(), 2));
 
-    let msg = |s: &str| WsEvent::Message(WsMessage::parse(s).unwrap());
+    let msg = |s: &str| WsEvent::Message { msg: WsMessage::parse(s).unwrap(), recv_ms: 1797262961500 };
     let trades = r#"{"channel":"trades","data":[
         {"coin":"xyz:NVDA","side":"B","px":"127.95","sz":"3","time":1797262961087,"hash":"0x01","tid":1},
         {"coin":"xyz:NVDA","side":"A","px":"127.94","sz":"0.5","time":1797262961090,"hash":"0x02","tid":2}]}"#;
@@ -114,7 +114,14 @@ async fn records_stream_into_all_tables() {
             .await,
         "[47122,47121]\t[3,1]\t[0.25]"
     );
-    assert_eq!(query(&ch, &format!("SELECT bid_px IS NULL, toString(ask_px) FROM {db}.bbo")).await, "1\t1465.5");
+    assert_eq!(
+        query(
+            &ch,
+            &format!("SELECT bid_px IS NULL, toString(ask_px), toUnixTimestamp64Milli(recv_time) FROM {db}.bbo")
+        )
+        .await,
+        "1\t1465.5\t1797262961500"
+    );
     assert_eq!(
         query(&ch, &format!("SELECT source, dex, toString(funding), toString(oracle_px), toString(impact_ask_px) FROM {db}.asset_ctx")).await,
         "ws\txyz\t-0.0028512345\t143.29\t136.3"

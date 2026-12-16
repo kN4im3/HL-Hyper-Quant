@@ -17,6 +17,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, client_async_tls_with_c
 
 use crate::error::{Error, Result};
 use crate::network::Network;
+use crate::nonce::now_ms;
 use crate::proxy::HttpProxy;
 pub use crate::types::ws::*;
 
@@ -27,7 +28,12 @@ pub enum WsEvent {
     Disconnected {
         reason: String,
     },
-    Message(WsMessage),
+    /// `recv_ms` is when the frame came off the socket, stamped before the event is queued: a
+    /// consumer that falls behind still sees how old the data really is.
+    Message {
+        msg: WsMessage,
+        recv_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -188,8 +194,8 @@ async fn session(
                 last_rx = Instant::now();
                 match msg {
                     Some(Ok(Message::Text(text))) => match WsMessage::parse(text.as_str()) {
-                        Ok(m) => {
-                            if ev_tx.send(WsEvent::Message(m)).await.is_err() {
+                        Ok(msg) => {
+                            if ev_tx.send(WsEvent::Message { msg, recv_ms: now_ms() }).await.is_err() {
                                 return Exit::Stop;
                             }
                         }

@@ -146,11 +146,11 @@ pub async fn run(cfg: Config, network: Network) -> Result<()> {
 
 pub async fn record_stream(conn: String, mut events: mpsc::Receiver<WsEvent>, sinks: Sinks, depth: usize) {
     while let Some(ev) = events.recv().await {
-        let now = now_ms();
         match ev {
             WsEvent::Connected => sinks.event("connected", &conn, "").await,
             WsEvent::Disconnected { reason } => sinks.event("disconnected", &conn, &reason).await,
-            WsEvent::Message(m) => match m {
+            // Rows carry the time the frame came off the socket, not when this task got to it.
+            WsEvent::Message { msg, recv_ms: now } => match msg {
                 WsMessage::Trades(trades) => {
                     for t in &trades {
                         sinks.trades.send(to_line(&TradeRow::new(t, now))).await;

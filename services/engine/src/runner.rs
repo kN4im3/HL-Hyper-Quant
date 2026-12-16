@@ -204,7 +204,7 @@ async fn run_loop<V: Venue>(
             ev = ws_rx.recv() => {
                 let Some(ev) = ev else { warn!("websocket task ended"); break };
                 match ev {
-                    WsEvent::Message(msg) => on_ws_message(&mut engine, &msg, started_at),
+                    WsEvent::Message { msg, recv_ms } => on_ws_message(&mut engine, &msg, recv_ms, started_at),
                     WsEvent::Connected => info!("websocket connected"),
                     WsEvent::Disconnected { reason } => warn!(%reason, "websocket disconnected; reconnecting"),
                 }
@@ -278,11 +278,14 @@ async fn poll_bars(
     }
 }
 
-fn on_ws_message<V: Venue>(engine: &mut Engine<V>, msg: &WsMessage, started_at: u64) {
+/// `recv_ms` is when the frame came off the socket. A quote keeps it as its age: if this loop
+/// was busy (a slow REST call) while BBO frames queued up, the quote must not look fresher than it
+/// is, or a stale price could pass the max quote age check.
+fn on_ws_message<V: Venue>(engine: &mut Engine<V>, msg: &WsMessage, recv_ms: u64, started_at: u64) {
     match msg {
         WsMessage::Bbo(b) => {
             if let [Some(bid), Some(ask)] = &b.bbo {
-                engine.on_quote(&b.coin, Quote { bid: bid.px, ask: ask.px, recv_ms: now_ms() }, b.time);
+                engine.on_quote(&b.coin, Quote { bid: bid.px, ask: ask.px, recv_ms }, b.time);
             }
         }
         WsMessage::ActiveAssetCtx(c) => engine.on_ctx(&c.coin, c.ctx.funding, c.ctx.mark_px),
@@ -315,5 +318,66 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hl_client::{AssetInfo, AssetKind};
+    use rust_decimal_macros::dec;
+
+    use super::*;
+
+    const CONFIG: &str = r#"
+name = "test"
+network = "mainnet"
+mode = "paper"
+
+[[markets]]
+coin = "BTC"
+interval = "1h"
+notional = 1000
+
+[strategy]
+kind = "donchian"
+entry_period = 5
+exit_period = 3
+
+[risk]
+max_order_notional = 1500
+max_position_notional = 1500
+max_gross_notional = 2000
+max_daily_loss_pct = 3
+max_drawdown_pct = 10
+"#;
+
+    #[test]
+    fn a_quote_handled_late_keeps_the_time_it_was_received() {
+        let cfg: Config = toml::from_str(CONFIG).unwrap();
+        let (sim, _events) = SimExchange::new(SimConfig {
+            initial_equity: dec!(10000),
+            maker_fee: dec!(0.00015),
+            taker_fee: dec!(0.00045),
+        });
+        let asset = AssetInfo {
+            coin: "BTC".into(),
+            asset: 0,
+            sz_decimals: 5,
+            max_leverage: 40,
+            only_isolated: false,
+            is_delisted: false,
+            kind: AssetKind::Perp { dex: String::new() },
+        };
+        let mut engine = Engine::new(&cfg, sim, vec![(cfg.markets[0].clone(), asset)], Audit::null(), 0);
+        let frame = WsMessage::parse(
+            r#"{"channel":"bbo","data":{"coin":"BTC","time":1000,"bbo":[
+                {"px":"100","sz":"1","n":1},{"px":"101","sz":"1","n":1}]}}"#,
+        )
+        .unwrap();
+        // Received at 5000, but the loop only got to it 20 s later (it was busy).
+        on_ws_message(&mut engine, &frame, 5_000, 0);
+        let quote = engine.markets[0].quote.unwrap();
+        assert_eq!((quote.bid, quote.ask), (dec!(100), dec!(101)));
+        assert_eq!(quote.age_ms(25_000), 20_000, "the queue delay counts toward the quote's age");
     }
 }

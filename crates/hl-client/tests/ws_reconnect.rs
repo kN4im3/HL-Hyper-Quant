@@ -67,8 +67,8 @@ async fn resubscribes_after_server_disconnect() {
         match next_event(&mut events).await {
             WsEvent::Connected => connects += 1,
             WsEvent::Disconnected { .. } => disconnects += 1,
-            WsEvent::Message(WsMessage::L2Book(b)) => books.push(b.time),
-            WsEvent::Message(_) => {}
+            WsEvent::Message { msg: WsMessage::L2Book(b), .. } => books.push(b.time),
+            WsEvent::Message { .. } => {}
         }
     }
     assert_eq!(books, vec![1, 2]);
@@ -127,7 +127,7 @@ async fn connects_through_http_connect_proxy() {
     client.subscribe(Subscription::l2_book("BTC")).unwrap();
 
     loop {
-        if let WsEvent::Message(WsMessage::L2Book(b)) = next_event(&mut events).await {
+        if let WsEvent::Message { msg: WsMessage::L2Book(b), .. } = next_event(&mut events).await {
             assert_eq!(b.time, 7);
             break;
         }

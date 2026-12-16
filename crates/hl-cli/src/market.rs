@@ -154,7 +154,7 @@ pub async fn watch(ctx: &Ctx, coin: &str, channel: Channel) -> Result<()> {
                 match ev {
                     WsEvent::Connected => eprintln!("[connected]"),
                     WsEvent::Disconnected { reason } => eprintln!("[disconnected: {reason}]"),
-                    WsEvent::Message(m) => print_msg(&m),
+                    WsEvent::Message { msg, .. } => print_msg(&msg),
                 }
             }
         }

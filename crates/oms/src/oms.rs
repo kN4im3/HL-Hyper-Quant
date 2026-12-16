@@ -241,6 +241,7 @@ impl Oms {
             status: OrderStatus::PendingNew,
             oid: None,
             filled: Decimal::ZERO,
+            fill_msgs: Decimal::ZERO,
             reported_filled: Decimal::ZERO,
             created_ms: now,
             updated_ms: now,
@@ -392,9 +393,12 @@ impl Oms {
         if self.before_snapshot(f) {
             // Already in the adopted position: not applied again, but it is still part of its
             // order's execution, so it must not linger as an unconfirmed fill either.
+            // Adoption may already have counted it (from the reported size): catch up to the
+            // fill messages seen, never add to what is already there.
             if let Some(cloid) = self.lookup(f.cloid, f.oid) {
                 if let Some(o) = self.orders.get_mut(&cloid) {
-                    o.filled = (o.filled + f.sz).min(o.intent.sz).max(o.filled);
+                    o.fill_msgs += f.sz;
+                    o.filled = o.filled.max(o.fill_msgs);
                     o.updated_ms = now;
                 }
             }
@@ -410,6 +414,7 @@ impl Oms {
             self.set_oid(cloid, f.oid);
             if let Some(o) = self.orders.get_mut(&cloid) {
                 o.filled += f.sz;
+                o.fill_msgs += f.sz;
                 o.updated_ms = now;
                 if o.filled >= o.intent.sz && o.status.is_working() {
                     o.status = OrderStatus::Filled;
@@ -728,6 +733,34 @@ mod tests {
         assert!(m.position_unsettled("BTC"));
         m.reconcile(&snap(&[], vec![]), 5, 15_000);
         assert!(m.order(&o2.cloid).is_some_and(|o| !o.cancel_unsettled));
+    }
+
+    #[test]
+    fn a_replayed_fill_of_a_still_resting_order_does_not_use_up_its_reservation() {
+        // A buy of 2: 1 executed at t=500 (its fill message delayed), 1 still resting.
+        let mut m = oms();
+        let o = m.create(intent(Side::Buy, dec!(2)), 0);
+        m.on_place_result(o.cloid, &ActionStatus::Resting { oid: 9, cloid: None }, 0);
+        let resting = ExchangeOrder {
+            coin: "BTC".into(),
+            side: Side::Buy,
+            px: dec!(100),
+            remaining_sz: dec!(1),
+            orig_sz: dec!(2),
+            oid: 9,
+            cloid: Some(o.cloid),
+        };
+        for t in [1_000, 2_000] {
+            let snap = AccountSnapshot { time: t, ..snap(&[("BTC", dec!(1))], vec![resting.clone()]) };
+            m.reconcile(&snap, t, 0);
+        }
+        assert_eq!(m.position("BTC"), dec!(1), "adopted, with the execution in it");
+        assert_eq!(m.working_by_side("BTC"), (dec!(1), dec!(0)));
+
+        m.on_fill(&Fill { time: 500, ..fill(&o, dec!(1), 80) }, 2_100);
+        assert_eq!(m.position("BTC"), dec!(1));
+        assert_eq!(m.working_by_side("BTC"), (dec!(1), dec!(0)), "the resting 1 stays reserved");
+        assert_eq!(m.worst_case_exposure("BTC"), dec!(2));
     }
 
     #[test]

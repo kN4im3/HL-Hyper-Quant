@@ -90,8 +90,13 @@ pub struct Order {
     pub intent: OrderIntent,
     pub status: OrderStatus,
     pub oid: Option<u64>,
-    /// Filled quantity confirmed by fill messages (drives positions).
+    /// Filled quantity known to be in our positions: from fill messages, or from executions a
+    /// position adopted from the exchange already contained.
     pub filled: Decimal,
+    /// Total of the fill messages seen for this order, whatever their time. Lets a replayed fill
+    /// that an adopted position already contained bring `filled` up to date without counting
+    /// the same execution twice.
+    pub fill_msgs: Decimal,
     /// Filled quantity the exchange has reported in responses / order updates, which can run
     /// ahead of fill messages. The difference is "unconfirmed" and counted by the executor.
     pub reported_filled: Decimal,

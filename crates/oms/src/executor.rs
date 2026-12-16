@@ -236,6 +236,7 @@ mod tests {
             status,
             oid: Some(1),
             filled: dec!(0),
+            fill_msgs: dec!(0),
             reported_filled: dec!(0),
             created_ms: 0,
             updated_ms: 0,
