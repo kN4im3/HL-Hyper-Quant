@@ -221,9 +221,15 @@ impl Oms {
     /// True if a fill is already reflected in a position adopted from the exchange, at startup
     /// or by reconciliation.
     fn before_snapshot(&self, f: &Fill) -> bool {
-        let startup = self.fill_cutoff.get(dex_of(&f.coin)).copied().or(self.default_cutoff);
-        let adopted = self.coin_cutoff.get(&f.coin).copied();
-        startup.max(adopted).is_some_and(|cutoff| f.time <= cutoff)
+        self.adopted_through(&f.coin, f.time)
+    }
+
+    /// True if executions in `coin` up to exchange time `time` are inside a position adopted
+    /// from the exchange (at startup or by reconciliation).
+    fn adopted_through(&self, coin: &str, time: u64) -> bool {
+        let startup = self.fill_cutoff.get(dex_of(coin)).copied().or(self.default_cutoff);
+        let adopted = self.coin_cutoff.get(coin).copied();
+        startup.max(adopted).is_some_and(|cutoff| time <= cutoff)
     }
 
     /// Register a new order before sending it.
@@ -344,8 +350,14 @@ impl Oms {
     pub fn on_order_update(&mut self, u: &OrderUpdate, now: u64) {
         let Some(cloid) = self.lookup(u.cloid, u.oid) else { return };
         self.set_oid(cloid, u.oid);
+        let adopted = self.adopted_through(&u.coin, u.time);
         let Some(o) = self.orders.get_mut(&cloid) else { return };
         o.reported_filled = o.reported_filled.max(u.orig_sz - u.remaining_sz);
+        if adopted {
+            // A status from before an adopted snapshot: the executions it reports are in that
+            // position already, so they count as confirmed, not as fills still on their way.
+            o.filled = o.filled.max(o.reported_filled);
+        }
         o.updated_ms = now;
         if u.status != "open" && u.status != "triggered" {
             // A final status carries the executed size: any fill is now counted as unconfirmed.
@@ -378,6 +390,14 @@ impl Oms {
             }
         }
         if self.before_snapshot(f) {
+            // Already in the adopted position: not applied again, but it is still part of its
+            // order's execution, so it must not linger as an unconfirmed fill either.
+            if let Some(cloid) = self.lookup(f.cloid, f.oid) {
+                if let Some(o) = self.orders.get_mut(&cloid) {
+                    o.filled = (o.filled + f.sz).min(o.intent.sz).max(o.filled);
+                    o.updated_ms = now;
+                }
+            }
             return false;
         }
         let pos = self.positions.entry(f.coin.clone()).or_default();
@@ -708,6 +728,59 @@ mod tests {
         assert!(m.position_unsettled("BTC"));
         m.reconcile(&snap(&[], vec![]), 5, 15_000);
         assert!(m.order(&o2.cloid).is_some_and(|o| !o.cancel_unsettled));
+    }
+
+    #[test]
+    fn late_news_of_an_execution_inside_an_adopted_position_is_not_counted_again() {
+        // A buy of 1 fills at t=500 while both its status and its fill message are delayed.
+        // Two reconciles (t=1000, t=2000) adopt the exchange's long of 1.
+        let adopt = |m: &mut Oms| {
+            for t in [1_000, 2_000] {
+                let snap = AccountSnapshot { time: t, ..snap(&[("BTC", dec!(1))], vec![]) };
+                m.reconcile(&snap, t, 0);
+            }
+            assert_eq!(m.position("BTC"), dec!(1));
+        };
+        let status = OrderUpdate {
+            coin: "BTC".into(),
+            oid: 9,
+            cloid: None,
+            status: "filled".into(),
+            orig_sz: dec!(1),
+            remaining_sz: dec!(0),
+            time: 500,
+        };
+
+        // The status arrives first, then the fill message.
+        let mut m = oms();
+        let o = m.create(intent(Side::Buy, dec!(1)), 0);
+        m.on_place_result(o.cloid, &ActionStatus::Resting { oid: 9, cloid: None }, 0);
+        adopt(&mut m);
+        m.on_order_update(&status, 2_100);
+        assert_eq!(m.effective_position("BTC"), dec!(1), "not 2: the execution is in the adopted long");
+        m.on_fill(&Fill { time: 500, ..fill(&o, dec!(1), 70) }, 2_200);
+        assert_eq!(m.effective_position("BTC"), dec!(1));
+
+        // The fill message arrives first, then the status.
+        let mut m = oms();
+        let o = m.create(intent(Side::Buy, dec!(1)), 0);
+        m.on_place_result(o.cloid, &ActionStatus::Resting { oid: 9, cloid: None }, 0);
+        adopt(&mut m);
+        m.on_fill(&Fill { time: 500, ..fill(&o, dec!(1), 70) }, 2_100);
+        m.on_order_update(&status, 2_200);
+        assert_eq!(m.effective_position("BTC"), dec!(1));
+        assert_eq!(m.position("BTC"), dec!(1));
+        // Executions on both sides of the adopted snapshot: 1 at t=500 (adopted), 1 more at
+        // t=2500 (after it), so the final status, also at t=2500, is newer than the snapshot.
+        let mut m = oms();
+        let o = m.create(intent(Side::Buy, dec!(2)), 0);
+        m.on_place_result(o.cloid, &ActionStatus::Resting { oid: 9, cloid: None }, 0);
+        adopt(&mut m);
+        m.on_fill(&Fill { time: 500, ..fill(&o, dec!(1), 71) }, 2_400);
+        m.on_fill(&Fill { time: 2_500, ..fill(&o, dec!(1), 72) }, 2_500);
+        m.on_order_update(&OrderUpdate { orig_sz: dec!(2), time: 2_500, ..status.clone() }, 2_600);
+        assert_eq!(m.position("BTC"), dec!(2));
+        assert_eq!(m.effective_position("BTC"), dec!(2), "the adopted part is not unconfirmed as well");
     }
 
     #[test]
