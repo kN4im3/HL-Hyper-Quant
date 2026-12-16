@@ -14,6 +14,9 @@ network = "mainnet"            # market data source (and order venue in live mod
 mode = "paper"                 # paper | live
 state_dir = "var/engine"       # audit.jsonl lives here; create a file named KILL here to stop trading
 kill_policy = "flatten"        # flatten | cancel_only
+# At start, a trend found by replaying history is entered only on the strategy's next signal
+# (a position already held in that direction is kept). true: enter it at once.
+enter_mid_trend = false
 
 [[markets]]
 coin = "BTC"

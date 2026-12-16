@@ -66,12 +66,20 @@ pub struct Market {
     pub funding: Option<Decimal>,
     pub mark: Option<Decimal>,
     pub exposure: Decimal,
+    /// Replayed exposure held back at startup until the strategy's next signal (see
+    /// `Config::enter_mid_trend`). While set, the market targets flat.
+    pub waiting_for_signal: Option<Decimal>,
     blocked_until: u64,
 }
 
 impl Market {
     pub fn coin(&self) -> &str {
         &self.asset.coin
+    }
+
+    /// The exposure to trade: the strategy's, unless it is held back until its next signal.
+    pub fn target_exposure(&self) -> Decimal {
+        if self.waiting_for_signal.is_some() { Decimal::ZERO } else { self.exposure }
     }
 
     /// Best available price: quote mid, else mark.
@@ -95,6 +103,7 @@ pub struct Engine<V: Venue> {
     account_marks: HashMap<String, Decimal>,
     audit: Audit,
     kill_policy: KillPolicy,
+    enter_mid_trend: bool,
     timing: Timing,
     started: bool,
     funding_hour: Option<u64>,
@@ -117,6 +126,7 @@ impl<V: Venue> Engine<V> {
                 funding: None,
                 mark: None,
                 exposure: Decimal::ZERO,
+                waiting_for_signal: None,
                 blocked_until: 0,
             })
             .collect();
@@ -131,6 +141,7 @@ impl<V: Venue> Engine<V> {
             account_marks: HashMap::new(),
             audit,
             kill_policy: cfg.kill_policy,
+            enter_mid_trend: cfg.enter_mid_trend,
             timing: cfg.timing,
             started: false,
             funding_hour: None,
@@ -179,6 +190,10 @@ impl<V: Venue> Engine<V> {
         let prev = m.exposure;
         m.exposure = m.strategy.on_bar(bar).clamp(Decimal::NEGATIVE_ONE, Decimal::ONE);
         m.last_bar_open = Some(bar.open_time);
+        if m.waiting_for_signal.is_some_and(|held| held != m.exposure) {
+            // The strategy moved on from the direction held back at startup: a fresh signal.
+            m.waiting_for_signal = None;
+        }
         let exposure = m.exposure;
         if self.started {
             self.audit.log(
@@ -207,8 +222,9 @@ impl<V: Venue> Engine<V> {
         if px <= Decimal::ZERO {
             return;
         }
-        let qty = m.asset.round_sz((m.exposure * m.cfg.notional / px).abs());
-        let target = if m.exposure < Decimal::ZERO { -qty } else { qty };
+        let exposure = m.target_exposure();
+        let qty = m.asset.round_sz((exposure * m.cfg.notional / px).abs());
+        let target = if exposure < Decimal::ZERO { -qty } else { qty };
         let coin = m.asset.coin.clone();
         if self.exec.target(&coin) != Some(target) {
             self.exec.set_target(&coin, target, now);
@@ -295,6 +311,21 @@ impl<V: Venue> Engine<V> {
         self.account_marks.extend(snap.marks.clone());
         self.risk.on_account(snap.equity, now);
         self.equity = Some(snap.equity);
+        if !self.enter_mid_trend {
+            // The replay may leave a strategy mid-trend. Keep a position the account already
+            // holds in that direction (a restart); otherwise wait for the next signal rather
+            // than enter (or reverse into) a trend that started before this run.
+            for m in &mut self.markets {
+                let pos = self.oms.position(&m.asset.coin);
+                let holding = !pos.is_zero() && (pos > Decimal::ZERO) == (m.exposure > Decimal::ZERO);
+                if !m.exposure.is_zero() && !holding {
+                    info!(coin = %m.asset.coin, exposure = %m.exposure, "mid-trend at start; waiting for the next signal");
+                    m.waiting_for_signal = Some(m.exposure);
+                    // Replaces the target the replay set, even if no price is known yet.
+                    self.exec.set_target(&m.asset.coin, Decimal::ZERO, now);
+                }
+            }
+        }
         let positions: Vec<_> =
             self.markets.iter().map(|m| (m.coin().to_owned(), self.oms.position(m.coin()))).collect();
         info!(equity = %snap.equity, ?positions, "engine started");
@@ -591,6 +622,7 @@ impl<V: Venue> Engine<V> {
                 json!({
                     "coin": m.coin(),
                     "exposure": m.exposure,
+                    "waiting_for_signal": m.waiting_for_signal.is_some(),
                     "target": self.exec.target(m.coin()),
                     "position": self.oms.effective_position(m.coin()),
                     "working": self.oms.working_qty(m.coin()),

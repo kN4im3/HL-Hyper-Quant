@@ -41,6 +41,12 @@ pub struct Config {
     pub state_dir: PathBuf,
     #[serde(default = "d_kill_policy")]
     pub kill_policy: KillPolicy,
+    /// At startup the strategy is replayed over history and may already be in a trend. `false`
+    /// (default): a market where the account does not already hold that direction waits for
+    /// the strategy's next signal instead of entering mid-trend; a position that matches is
+    /// kept (a restart). `true`: follow the replayed direction at once, as a backtest would.
+    #[serde(default)]
+    pub enter_mid_trend: bool,
     pub markets: Vec<MarketConfig>,
     pub strategy: StrategyConfig,
     pub risk: RiskConfig,

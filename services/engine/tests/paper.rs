@@ -713,3 +713,73 @@ async fn nothing_is_placed_after_a_cancel_until_its_executed_size_is_known() {
     assert_eq!(h.working().len(), 1, "requoted once settled");
     assert_eq!(h.working()[0].1, dec!(111.9));
 }
+
+/// History in which a breakout to 110 happened before the engine started.
+fn replay_into_a_long(h: &mut Harness) {
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.bar(6, dec!(110));
+    h.quote(dec!(109.9), dec!(110.1));
+    assert_eq!(h.engine.markets[0].exposure, dec!(1), "replay ends mid-trend");
+}
+
+#[tokio::test]
+async fn a_flat_start_mid_trend_waits_for_the_next_signal() {
+    let mut h = Harness::new();
+    replay_into_a_long(&mut h);
+    h.engine.start(h.now).await.unwrap();
+    h.tick(1000).await;
+    assert!(h.working().is_empty(), "no mid-trend entry");
+    assert_eq!(h.engine.exec.target("BTC"), Some(dec!(0)));
+
+    // The trend ends (exit signal): now in step with the strategy, still flat.
+    for (i, c) in [(7, dec!(108)), (8, dec!(109)), (9, dec!(108)), (10, dec!(104))] {
+        h.bar(i, c);
+    }
+    assert_eq!(h.engine.markets[0].exposure, dec!(0));
+    assert!(h.engine.markets[0].waiting_for_signal.is_none());
+    h.tick(1000).await;
+    assert!(h.working().is_empty());
+
+    // A fresh breakout: entered.
+    h.quote(dec!(119.9), dec!(120.1));
+    h.bar(11, dec!(120));
+    h.tick(1000).await;
+    assert_eq!(h.working().len(), 1, "enters on the next signal");
+    assert_eq!(h.working()[0].0, hl_oms::Side::Buy);
+}
+
+#[tokio::test]
+async fn a_restart_keeps_a_position_in_the_replayed_direction() {
+    let mut h = Harness::new();
+    replay_into_a_long(&mut h);
+    // The previous run left the long on the account.
+    let held = hl_oms::OrderIntent {
+        coin: "BTC".into(),
+        asset: 0,
+        side: hl_oms::Side::Buy,
+        px: dec!(111),
+        sz: dec!(9.0909),
+        tif: hl_client::types::exchange::Tif::Ioc,
+        reduce_only: false,
+    };
+    h.engine.venue.place(&[(hl_oms::CloidGen::new("earlier", 1).next_cloid(), held)]).await.unwrap();
+    h.drain();
+    h.engine.start(h.now).await.unwrap();
+    h.tick(1000).await;
+    assert!(h.engine.markets[0].waiting_for_signal.is_none());
+    assert_eq!(h.position(), dec!(9.0909));
+    assert!(h.working().is_empty(), "kept, not closed");
+}
+
+#[tokio::test]
+async fn enter_mid_trend_follows_the_replayed_direction_at_once() {
+    let mut h = Harness::with_config(
+        &CONFIG.replace("kill_policy = \"flatten\"", "kill_policy = \"flatten\"\nenter_mid_trend = true"),
+    );
+    replay_into_a_long(&mut h);
+    h.engine.start(h.now).await.unwrap();
+    h.tick(1000).await;
+    assert_eq!(h.working().len(), 1, "enters the running trend");
+}
