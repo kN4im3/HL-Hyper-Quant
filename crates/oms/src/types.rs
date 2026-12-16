@@ -98,11 +98,19 @@ pub struct Order {
     pub created_ms: u64,
     pub updated_ms: u64,
     pub note: Option<String>,
+    /// Cancelled by a cancel answer, which does not say how much filled first. Until an order
+    /// update or a reconcile tells, its remaining size stays reserved as if still working.
+    pub cancel_unsettled: bool,
 }
 
 impl Order {
     pub fn remaining(&self) -> Decimal {
         (self.intent.sz - self.filled.max(self.reported_filled)).max(Decimal::ZERO)
+    }
+
+    /// Working, or cancelled with a possible fill not yet accounted for: may still add exposure.
+    pub fn reserves(&self) -> bool {
+        self.status.is_working() || self.cancel_unsettled
     }
 
     /// Remaining quantity with sign (+ buy, − sell) while working, else zero.

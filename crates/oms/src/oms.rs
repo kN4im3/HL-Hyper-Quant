@@ -141,7 +141,7 @@ impl Oms {
 
     /// Remaining quantity of working buy orders and of working sell orders (both ≥ 0).
     pub fn working_by_side(&self, coin: &str) -> (Decimal, Decimal) {
-        self.orders.values().filter(|o| o.intent.coin == coin && o.status.is_working()).fold(
+        self.orders.values().filter(|o| o.intent.coin == coin && o.reserves()).fold(
             (Decimal::ZERO, Decimal::ZERO),
             |(buy, sell), o| match o.intent.side {
                 crate::Side::Buy => (buy + o.remaining(), sell),
@@ -173,8 +173,11 @@ impl Oms {
     /// explained it yet (e.g. an order filled while the fill stream was down). Our position may
     /// be stale, so nothing should be placed in `coin` until this clears: when the missing fill
     /// arrives, or when the next reconcile adopts the exchange's position.
+    ///
+    /// Also true while a cancelled order of `coin` may have filled first (see
+    /// [`Order::cancel_unsettled`]).
     pub fn position_unsettled(&self, coin: &str) -> bool {
-        self.suspect.contains_key(coin)
+        self.suspect.contains_key(coin) || self.orders.values().any(|o| o.cancel_unsettled && o.intent.coin == coin)
     }
 
     /// Every coin with a position, a working order, a reported fill not yet confirmed (e.g. an
@@ -187,7 +190,7 @@ impl Oms {
             .chain(
                 self.orders
                     .values()
-                    .filter(|o| o.status.is_working() || !o.signed_unconfirmed().is_zero())
+                    .filter(|o| o.reserves() || !o.signed_unconfirmed().is_zero())
                     .map(|o| o.intent.coin.clone()),
             )
             .chain(self.external.keys().cloned())
@@ -236,6 +239,7 @@ impl Oms {
             created_ms: now,
             updated_ms: now,
             note: None,
+            cancel_unsettled: false,
         };
         self.orders.insert(cloid, order.clone());
         order
@@ -301,7 +305,15 @@ impl Oms {
     /// stays `PendingCancel` and the next order update or reconciliation settles it.
     pub fn on_cancel_result(&mut self, cloid: Cloid, status: &ActionStatus, now: u64) {
         match status {
-            ActionStatus::Success => self.finish(cloid, OrderStatus::Canceled, None, now),
+            ActionStatus::Success => {
+                let was_working = self.orders.get(&cloid).is_some_and(|o| o.status.is_working());
+                self.finish(cloid, OrderStatus::Canceled, None, now);
+                // Part of it may have filled just before the cancel, with the fill message
+                // still on its way (or lost): keep the reservation until that is known.
+                if let Some(o) = self.orders.get_mut(&cloid).filter(|_| was_working) {
+                    o.cancel_unsettled = true;
+                }
+            }
             ActionStatus::Error(e) => {
                 if let Some(o) = self.orders.get_mut(&cloid) {
                     o.note = Some(format!("cancel error: {e}"));
@@ -335,6 +347,10 @@ impl Oms {
         let Some(o) = self.orders.get_mut(&cloid) else { return };
         o.reported_filled = o.reported_filled.max(u.orig_sz - u.remaining_sz);
         o.updated_ms = now;
+        if u.status != "open" && u.status != "triggered" {
+            // A final status carries the executed size: any fill is now counted as unconfirmed.
+            o.cancel_unsettled = false;
+        }
         match u.status.as_str() {
             "open" | "triggered" => {
                 if o.status == OrderStatus::PendingNew {
@@ -434,6 +450,14 @@ impl Oms {
                         report.missing_orders.push(cloid);
                     }
                 }
+            }
+        }
+        // Cancelled orders whose executed size was unknown: off the book in this snapshot, any
+        // fill is in its positions, which the position check below compares with ours.
+        for o in self.orders.values_mut().filter(|o| o.cancel_unsettled) {
+            let on_book = by_cloid.contains_key(&o.cloid) || o.oid.is_some_and(|oid| by_oid.contains_key(&oid));
+            if !on_book {
+                o.cancel_unsettled = false;
             }
         }
         for ex in &snap.open_orders {
@@ -647,6 +671,43 @@ mod tests {
         // A genuinely new fill still counts.
         assert!(m.on_fill(&fill(2, 32_000), 32_000));
         assert_eq!(m.position("BTC"), dec!(2));
+    }
+
+    #[test]
+    fn a_cancelled_order_keeps_its_reservation_until_its_executed_size_is_known() {
+        let mut m = oms();
+        let o = m.create(intent(Side::Buy, dec!(1)), 0);
+        m.on_place_result(o.cloid, &ActionStatus::Resting { oid: 7, cloid: None }, 0);
+        m.mark_cancel_requested(o.cloid, 1);
+        m.on_cancel_result(o.cloid, &ActionStatus::Success, 1);
+        // Cancelled, but part of it may have filled first: still reserved, coin on hold.
+        assert_eq!(m.order(&o.cloid).unwrap().status, OrderStatus::Canceled);
+        assert!(m.position_unsettled("BTC"));
+        assert_eq!(m.working_by_side("BTC"), (dec!(1), dec!(0)));
+        assert_eq!(m.worst_case_exposure("BTC"), dec!(1));
+
+        // The final order update says 0.4 executed before the cancel.
+        let canceled = OrderUpdate {
+            coin: "BTC".into(),
+            oid: 7,
+            cloid: None,
+            status: "canceled".into(),
+            orig_sz: dec!(1),
+            remaining_sz: dec!(0.6),
+            time: 1,
+        };
+        m.on_order_update(&canceled, 2);
+        assert!(!m.position_unsettled("BTC"));
+        assert_eq!(m.working_by_side("BTC"), (dec!(0), dec!(0)));
+        assert_eq!(m.effective_position("BTC"), dec!(0.4), "the executed part counts before its fill message");
+
+        // Without an order update, the next reconcile settles it instead.
+        let o2 = m.create(intent(Side::Buy, dec!(1)), 3);
+        m.on_place_result(o2.cloid, &ActionStatus::Resting { oid: 8, cloid: None }, 3);
+        m.on_cancel_result(o2.cloid, &ActionStatus::Success, 4);
+        assert!(m.position_unsettled("BTC"));
+        m.reconcile(&snap(&[], vec![]), 5, 15_000);
+        assert!(m.order(&o2.cloid).is_some_and(|o| !o.cancel_unsettled));
     }
 
     #[test]

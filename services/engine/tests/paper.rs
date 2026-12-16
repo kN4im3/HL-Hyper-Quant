@@ -678,3 +678,38 @@ async fn an_order_filled_while_fills_were_lost_is_not_placed_again() {
     assert!(h.working().is_empty());
     assert_eq!(h.engine.venue.snapshot().await.unwrap().positions["BTC"], dec!(9.0909), "bought once");
 }
+
+#[tokio::test]
+async fn nothing_is_placed_after_a_cancel_until_its_executed_size_is_known() {
+    let mut h = Harness::new();
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.quote(dec!(109.9), dec!(110.1));
+    h.engine.start(h.now).await.unwrap();
+    h.bar(6, dec!(110));
+    h.tick(1000).await;
+    assert_eq!(h.working().len(), 1, "entry bid resting");
+
+    // The market moves away: the executor cancels the stale bid to requote. The order update
+    // that would say how much of it filled first is lost (the stream is down).
+    h.now += 6_000;
+    h.engine.on_quote("BTC", Quote { bid: dec!(111.9), ask: dec!(112.1), recv_ms: h.now }, h.now);
+    h.engine.tick(h.now).await;
+    while h.events.try_recv().is_ok() {}
+    assert!(h.working().is_empty(), "stale bid cancelled");
+    assert!(h.engine.oms.position_unsettled("BTC"));
+    for _ in 0..3 {
+        h.now += 1_000;
+        h.engine.on_quote("BTC", Quote { bid: dec!(111.9), ask: dec!(112.1), recv_ms: h.now }, h.now);
+        h.engine.tick(h.now).await;
+        assert!(h.working().is_empty(), "no replacement while the cancelled order's fills are unknown");
+    }
+
+    // Reconcile: off the book, positions agree (it had not filled) → requote.
+    h.engine.reconcile(h.now).await;
+    assert!(!h.engine.oms.position_unsettled("BTC"));
+    h.tick(1000).await;
+    assert_eq!(h.working().len(), 1, "requoted once settled");
+    assert_eq!(h.working()[0].1, dec!(111.9));
+}

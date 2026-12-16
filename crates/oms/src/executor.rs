@@ -240,6 +240,7 @@ mod tests {
             created_ms: 0,
             updated_ms: 0,
             note: None,
+            cancel_unsettled: false,
         }
     }
 
