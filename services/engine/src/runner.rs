@@ -1,5 +1,6 @@
 //! The live loop: market data over WebSocket, bars over REST, timers and shutdown.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -134,14 +135,29 @@ fn next_boundary(now: u64, step: u64, delay: u64) -> u64 {
 }
 
 async fn refresh_quote<V: Venue>(info: &InfoClient, engine: &mut Engine<V>, coin: &str) {
-    match info.l2_book(coin).await {
-        Ok(book) => {
-            if let (Some(b), Some(a)) = (book.best_bid(), book.best_ask()) {
-                engine.on_quote(coin, Quote { bid: b.px, ask: a.px, recv_ms: now_ms() }, book.time);
-            }
-        }
-        Err(e) => warn!(coin, error = %e, "REST book refresh failed"),
+    if let Some((quote, exch_time)) = book_quote(info, coin).await {
+        engine.on_quote(coin, quote, exch_time);
     }
+}
+
+/// Best bid / ask over REST, with the book's exchange time.
+async fn book_quote(info: &InfoClient, coin: &str) -> Option<(Quote, u64)> {
+    match info.l2_book(coin).await {
+        Ok(book) => match (book.best_bid(), book.best_ask()) {
+            (Some(b), Some(a)) => Some((Quote { bid: b.px, ask: a.px, recv_ms: now_ms() }, book.time)),
+            _ => None,
+        },
+        Err(e) => {
+            warn!(coin, error = %e, "REST book refresh failed");
+            None
+        }
+    }
+}
+
+/// [`book_quote`] as a task: always reports back, so the coin can be refreshed again.
+async fn fetch_quote(info: InfoClient, coin: String, tx: mpsc::UnboundedSender<(String, Option<(Quote, u64)>)>) {
+    let quote = book_quote(&info, &coin).await;
+    let _ = tx.send((coin, quote));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -225,6 +241,10 @@ async fn run_loop<V: Venue>(
     tokio::pin!(shutdown);
     // Since when the market data WebSocket is down, and whether that was alerted.
     let mut ws_down: Option<(u64, String, bool)> = None;
+    // REST quote refreshes run as tasks: a slow book request must not hold up heartbeats,
+    // fills or shutdown. At most one per coin at a time.
+    let (quote_tx, mut quote_rx) = mpsc::unbounded_channel::<(String, Option<(Quote, u64)>)>();
+    let mut refreshing: HashSet<String> = HashSet::new();
 
     loop {
         tokio::select! {
@@ -250,6 +270,12 @@ async fn run_loop<V: Venue>(
             ev = recv_opt(&mut sim_rx) => {
                 if let Some(ev) = ev { engine.on_event(ev, now_ms()); }
             }
+            Some((coin, fetched)) = quote_rx.recv() => {
+                refreshing.remove(&coin);
+                if let Some((quote, exch_time)) = fetched {
+                    engine.on_quote(&coin, quote, exch_time);
+                }
+            }
             Some((coin, bar)) = bar_rx.recv() => {
                 engine.on_bar(&coin, &bar, now_ms());
             }
@@ -266,7 +292,9 @@ async fn run_loop<V: Venue>(
                 }
                 engine.check_kill_file(&kill_file, now);
                 for coin in engine.stale_quotes(now, cfg.risk.max_quote_age_ms / 2) {
-                    refresh_quote(&info, &mut engine, &coin).await;
+                    if refreshing.insert(coin.clone()) {
+                        tokio::spawn(fetch_quote(info.clone(), coin, quote_tx.clone()));
+                    }
                 }
                 engine.tick(now_ms()).await;
             }

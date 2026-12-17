@@ -43,6 +43,10 @@ pub struct WsConfig {
     pub ping_interval: Duration,
     /// Reconnect if nothing at all was received for this long.
     pub idle_timeout: Duration,
+    /// Give up on a connection attempt (proxy tunnel, TLS, WebSocket handshake) after this
+    /// long and try again: a peer that accepts the connection and then never answers must not
+    /// hang the client.
+    pub connect_timeout: Duration,
     pub min_backoff: Duration,
     pub max_backoff: Duration,
     /// Capacity of the event channel. When the consumer falls behind, reading from the
@@ -67,6 +71,7 @@ impl WsConfig {
             url: url.to_owned(),
             ping_interval: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(75),
+            connect_timeout: Duration::from_secs(15),
             min_backoff: Duration::from_millis(500),
             max_backoff: Duration::from_secs(30),
             event_buffer: 10_000,
@@ -168,9 +173,22 @@ async fn session(
     cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
     ev_tx: &mpsc::Sender<WsEvent>,
 ) -> Exit {
-    let stream = match open(cfg).await {
-        Ok(stream) => stream,
-        Err(e) => return Exit::Reconnect(format!("connect failed: {e}")),
+    // Keep taking commands while connecting, so a shutdown does not wait for the attempt.
+    let connecting = tokio::time::timeout(cfg.connect_timeout, open(cfg));
+    tokio::pin!(connecting);
+    let stream = loop {
+        tokio::select! {
+            r = &mut connecting => match r {
+                Ok(Ok(stream)) => break stream,
+                Ok(Err(e)) => return Exit::Reconnect(format!("connect failed: {e}")),
+                Err(_) => return Exit::Reconnect(format!("connect timed out after {:?}", cfg.connect_timeout)),
+            },
+            cmd = cmd_rx.recv() => match cmd {
+                Some(Command::Subscribe(s)) => { if !subs.contains(&s) { subs.push(s); } }
+                Some(Command::Unsubscribe(s)) => subs.retain(|x| x != &s),
+                Some(Command::Shutdown) | None => return Exit::Stop,
+            },
+        }
     };
     let (mut write, mut read) = stream.split();
 

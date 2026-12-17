@@ -136,3 +136,45 @@ async fn connects_through_http_connect_proxy() {
     assert_eq!(request_line, format!("CONNECT {ws_addr} HTTP/1.1"));
     client.shutdown();
 }
+
+/// A peer that accepts TCP connections and never answers (a stuck proxy or server).
+async fn silent_server() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((tcp, _)) = listener.accept().await {
+            held.push(tcp);
+        }
+    });
+    (url, task)
+}
+
+#[tokio::test]
+async fn a_connection_attempt_that_never_completes_times_out_and_is_retried() {
+    let (url, _server) = silent_server().await;
+    let mut cfg = WsConfig::with_url(&url);
+    cfg.proxy = None;
+    cfg.connect_timeout = Duration::from_millis(200);
+    cfg.min_backoff = Duration::from_millis(10);
+    let (_client, mut events) = WsClient::connect_with(cfg);
+    for _ in 0..2 {
+        match next_event(&mut events).await {
+            WsEvent::Disconnected { reason } => assert!(reason.contains("timed out"), "{reason}"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_hanging_connection_attempt() {
+    let (url, _server) = silent_server().await;
+    let mut cfg = WsConfig::with_url(&url);
+    cfg.proxy = None;
+    cfg.connect_timeout = Duration::from_secs(600);
+    let (client, mut events) = WsClient::connect_with(cfg);
+    tokio::time::sleep(Duration::from_millis(100)).await; // the attempt is now hanging
+    client.shutdown();
+    let end = timeout(Duration::from_secs(5), events.recv()).await.expect("task still running");
+    assert!(end.is_none(), "the task stopped without further events: {end:?}");
+}
