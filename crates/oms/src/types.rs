@@ -219,6 +219,21 @@ pub struct AccountSnapshot {
     pub marks: HashMap<String, Decimal>,
 }
 
+/// Money moved into (positive) or out of (negative) the perp DEXs whose equity the engine
+/// tracks, other than by trading or funding: deposits, withdrawals, transfers. The kill switch
+/// must not read these as profit or loss.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Transfer {
+    /// Exchange time.
+    pub time: u64,
+    /// Unique per entry (hash plus details): the same entry can be read twice across windows.
+    pub id: String,
+    /// The exchange's name for it: `deposit`, `withdraw`, `send`, …
+    pub kind: String,
+    /// `None`: a kind the engine does not know how to value. It may still move the equity.
+    pub amount: Option<Decimal>,
+}
+
 /// Best bid / ask with the local time it was received.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Quote {

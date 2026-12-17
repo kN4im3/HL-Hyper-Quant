@@ -12,19 +12,22 @@ use hl_client::types::exchange::ActionStatus;
 use hl_client::{AssetInfo, Cloid};
 use hl_oms::exchange::{ExchangeApi, ExchangeEvent, HlExchange};
 use hl_oms::executor::{ExecAction, Executor};
-use hl_oms::risk::{OrderCheck, RiskEngine};
+use hl_oms::risk::{OrderCheck, RiskEngine, RiskReject};
 use hl_oms::sim::{SimExchange, SimStats};
-use hl_oms::{CloidGen, Oms, OrderIntent, OrderStatus, Quote};
+use hl_oms::{AccountSnapshot, CloidGen, Oms, OrderIntent, OrderStatus, Quote, Transfer};
 use hl_strategy::{Bar, Strategy};
 use rust_decimal::Decimal;
 use serde_json::json;
 use tracing::{error, info, warn};
 
+use crate::alert::{Alerts, Level};
 use crate::audit::Audit;
 use crate::config::{Config, KillPolicy, MarketConfig, Timing};
 
 /// Rounds of cancel-and-check for leftover orders before `start` gives up.
 const START_CANCEL_ATTEMPTS: usize = 3;
+/// Alert once this many reconciles in a row could not read the account.
+const ACCOUNT_FAILURES_ALERT: u32 = 3;
 
 /// The exchange plus the hooks the simulator needs to follow the market.
 pub trait Venue: ExchangeApi {
@@ -108,6 +111,22 @@ pub struct Engine<V: Venue> {
     started: bool,
     funding_hour: Option<u64>,
     dead_man_ok: bool,
+    alerts: Alerts,
+    /// Transfers are counted up to this exchange time (the latest snapshot's)…
+    ledger_through: u64,
+    /// …including these, at exactly that time (the next window starts there again).
+    ledger_seen: Vec<String>,
+    /// Reconciles in a row that could not read the account (snapshot or ledger).
+    account_failures: u32,
+}
+
+/// Exchange time up to which a snapshot includes everything: its oldest DEX read.
+fn snapshot_through(snap: &AccountSnapshot) -> u64 {
+    snap.as_of.values().copied().min().unwrap_or(snap.time)
+}
+
+fn signed(d: Decimal) -> String {
+    if d > Decimal::ZERO { format!("+{d}") } else { d.to_string() }
 }
 
 impl<V: Venue> Engine<V> {
@@ -146,7 +165,20 @@ impl<V: Venue> Engine<V> {
             started: false,
             funding_hour: None,
             dead_man_ok: true,
+            alerts: Alerts::disabled(),
+            ledger_through: 0,
+            ledger_seen: Vec::new(),
+            account_failures: 0,
         }
+    }
+
+    /// Send alerts here (Telegram); without this they are only logged.
+    pub fn set_alerts(&mut self, alerts: Alerts) {
+        self.alerts = alerts;
+    }
+
+    pub fn alerts(&self) -> &Alerts {
+        &self.alerts
     }
 
     /// Register asset ids beyond the configured markets (the runner passes the whole universe).
@@ -309,6 +341,8 @@ impl<V: Venue> Engine<V> {
         }
         self.oms.adopt_snapshot(&snap);
         self.account_marks.extend(snap.marks.clone());
+        // Transfers before this are part of the starting equity.
+        self.ledger_through = snapshot_through(&snap);
         self.risk.on_account(snap.equity, now);
         self.equity = Some(snap.equity);
         if !self.enter_mid_trend {
@@ -329,6 +363,14 @@ impl<V: Venue> Engine<V> {
         let positions: Vec<_> =
             self.markets.iter().map(|m| (m.coin().to_owned(), self.oms.position(m.coin()))).collect();
         info!(equity = %snap.equity, ?positions, "engine started");
+        let waiting: Vec<&str> =
+            self.markets.iter().filter(|m| m.waiting_for_signal.is_some()).map(|m| m.coin()).collect();
+        let mut text =
+            format!("Engine started. Equity {} USD; positions {:?}", snap.equity.round_dp(2), snap.positions);
+        if !waiting.is_empty() {
+            text += &format!("; waiting for the next signal in {waiting:?}");
+        }
+        self.alerts.send(now, Level::Info, "start", &text);
         self.audit.log(
             now,
             "start",
@@ -447,6 +489,19 @@ impl<V: Venue> Engine<V> {
         };
         if let Err(r) = self.risk.check_order(&intent, &check) {
             warn!(%coin, reject = %r, "risk rejected order");
+            if !matches!(r, RiskReject::Killed(_)) {
+                let kind = format!("{r:?}");
+                let kind = kind.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+                self.alerts.send(
+                    now,
+                    Level::Warn,
+                    &format!("reject:{coin}:{kind}"),
+                    &format!(
+                        "{coin}: risk check rejected an order ({r}); retrying after {} s",
+                        self.timing.reject_backoff_ms / 1000
+                    ),
+                );
+            }
             self.audit.log(now, "risk_reject", json!({"coin": coin, "intent": intent, "reject": r}));
             self.markets[i].blocked_until = now + self.timing.reject_backoff_ms;
             return;
@@ -458,6 +513,15 @@ impl<V: Venue> Engine<V> {
                 let st = statuses.into_iter().next().unwrap_or(ActionStatus::Unknown(serde_json::Value::Null));
                 if let ActionStatus::Error(e) = &st {
                     info!(%coin, error = %e, "order rejected by exchange");
+                    // Post-only orders that would cross are rejected routinely as prices move.
+                    if !e.to_lowercase().contains("post only") {
+                        self.alerts.send(
+                            now,
+                            Level::Warn,
+                            &format!("exchange_reject:{coin}"),
+                            &format!("{coin}: order rejected by the exchange: {e}"),
+                        );
+                    }
                 } else {
                     info!(%coin, side = ?intent.side, px = %intent.px, sz = %intent.sz, tif = ?intent.tif, reason, "order placed");
                 }
@@ -466,6 +530,12 @@ impl<V: Venue> Engine<V> {
             }
             Err(e) => {
                 warn!(%coin, error = %e, "place request failed; outcome unknown until reconcile");
+                self.alerts.send(
+                    now,
+                    Level::Warn,
+                    &format!("place_error:{coin}"),
+                    &format!("{coin}: order request failed ({e}); its outcome is checked at the next reconcile"),
+                );
                 self.audit.log(now, "place_error", json!({"cloid": order.cloid, "error": e.to_string()}));
                 self.oms.on_place_unknown(order.cloid, &e.to_string(), now);
             }
@@ -484,17 +554,25 @@ impl<V: Venue> Engine<V> {
             }
             Err(e) => {
                 warn!(coin, error = %e, "cancel request failed");
+                self.alerts.send(
+                    now,
+                    Level::Warn,
+                    &format!("cancel_error:{coin}"),
+                    &format!("{coin}: cancel request failed: {e}"),
+                );
                 self.audit.log(now, "cancel_error", json!({"cloid": cloid, "error": e.to_string()}));
             }
         }
     }
 
-    /// Compare with the exchange, repair local state, cancel our orphans, update equity.
+    /// Compare with the exchange, repair local state, cancel our orphans, count transfers, and
+    /// feed equity to the kill switch.
     pub async fn reconcile(&mut self, now: u64) {
         let snap = match self.venue.snapshot().await {
             Ok(s) => s,
             Err(e) => {
                 warn!(error = %e, "snapshot failed; skipping reconcile");
+                self.account_read_failed(&format!("account snapshot failed: {e}"), now);
                 return;
             }
         };
@@ -509,10 +587,119 @@ impl<V: Venue> Engine<V> {
         if !report.is_clean() {
             warn!(?report, "reconcile found differences");
             self.audit.log(now, "reconcile", json!(report));
+            // First sightings of a position difference are usually fills in flight: alert only
+            // once they are resolved by adoption.
+            let mut notes = Vec::new();
+            for (coin, ours, theirs) in &report.adopted_positions {
+                notes.push(format!("{coin} position taken from the exchange: {theirs} (we had {ours})"));
+            }
+            if !report.orphan_orders.is_empty() {
+                notes.push(format!("{} order(s) of ours we did not know about, cancelled", report.orphan_orders.len()));
+            }
+            if !report.missing_orders.is_empty() {
+                notes.push(format!("{} order(s) we thought open were gone", report.missing_orders.len()));
+            }
+            if !notes.is_empty() {
+                self.alerts.send(now, Level::Warn, "reconcile", &format!("Reconcile: {}", notes.join("; ")));
+            }
         }
         self.equity = Some(snap.equity);
+        // Equity is judged only together with the transfers it may include.
+        let through = snapshot_through(&snap);
+        if let Err(e) = self.count_transfers(through, now).await {
+            warn!(error = %e, "reading the transfer ledger failed; loss limits not checked this round");
+            self.account_read_failed(&format!("transfer ledger read failed: {e}"), now);
+            return;
+        }
+        if self.account_failures >= ACCOUNT_FAILURES_ALERT {
+            info!("account reads work again");
+            self.alerts.send(
+                now,
+                Level::Info,
+                "account_ok",
+                "Account reads work again; loss limits are checked again.",
+            );
+        }
+        self.account_failures = 0;
         if let Some(reason) = self.risk.on_account(snap.equity, now) {
             self.on_kill(&reason, now);
+        }
+    }
+
+    /// Feed transfers up to exchange time `through` to the kill switch, each once.
+    async fn count_transfers(&mut self, through: u64, now: u64) -> hl_client::Result<()> {
+        if through < self.ledger_through {
+            return Ok(());
+        }
+        let transfers = self.venue.transfers(self.ledger_through, through).await?;
+        let mut seen_at_end = Vec::new();
+        for t in transfers {
+            if t.time > through {
+                continue; // counted with the snapshot that includes it
+            }
+            if t.time == through {
+                seen_at_end.push(t.id.clone());
+            }
+            if !self.ledger_seen.contains(&t.id) {
+                self.on_transfer(t, now);
+            }
+        }
+        if through > self.ledger_through {
+            self.ledger_seen.clear();
+        }
+        self.ledger_seen.extend(seen_at_end);
+        self.ledger_seen.sort();
+        self.ledger_seen.dedup();
+        self.ledger_through = through;
+        Ok(())
+    }
+
+    fn on_transfer(&mut self, t: Transfer, now: u64) {
+        self.audit.log(now, "transfer", json!(t));
+        match t.amount {
+            Some(a) if a.is_zero() => {}
+            Some(a) => {
+                self.risk.on_transfer(a);
+                info!(kind = %t.kind, amount = %a, "transfer; not counted as profit or loss");
+                self.alerts.send(
+                    now,
+                    Level::Info,
+                    &format!("transfer:{}", t.id),
+                    &format!(
+                        "{} {} USD seen. The loss limits do not count it as profit or loss (net moved since start: {} USD).",
+                        t.kind,
+                        signed(a),
+                        signed(self.risk.transfers())
+                    ),
+                );
+            }
+            None => {
+                warn!(kind = %t.kind, "ledger entry of an unknown kind; any money it moved counts as profit or loss");
+                self.alerts.send(
+                    now,
+                    Level::Warn,
+                    &format!("ledger:{}", t.kind),
+                    &format!(
+                        "Ledger entry of a kind the engine cannot value ({}). If it moved money, the loss limits count that as profit or loss.",
+                        t.kind
+                    ),
+                );
+            }
+        }
+    }
+
+    fn account_read_failed(&mut self, error: &str, now: u64) {
+        self.account_failures += 1;
+        if self.account_failures == ACCOUNT_FAILURES_ALERT {
+            self.alerts.send(
+                now,
+                Level::Warn,
+                "account",
+                &format!(
+                    "Cannot read the account ({ACCOUNT_FAILURES_ALERT} reconciles in a row): {error}. \
+                     Positions are not reconciled and the loss limits are not checked until it works."
+                ),
+            );
         }
     }
 
@@ -525,6 +712,16 @@ impl<V: Venue> Engine<V> {
 
     fn on_kill(&mut self, reason: &str, now: u64) {
         error!(reason, policy = ?self.kill_policy, "KILL SWITCH: no new risk until restart");
+        let action = match self.kill_policy {
+            KillPolicy::Flatten => "Closing all positions with reduce-only orders",
+            KillPolicy::CancelOnly => "Cancelling orders; positions are left as they are",
+        };
+        self.alerts.send(
+            now,
+            Level::Critical,
+            "kill",
+            &format!("KILL SWITCH: {reason}. {action}. No new positions until restarted by hand."),
+        );
         self.audit.log(now, "kill", json!({"reason": reason, "policy": format!("{:?}", self.kill_policy)}));
         // Flatten: drive every target to zero with reduce-only orders (the only ones risk now
         // allows). Cancel only: `tick` cancels working orders and places nothing at all, so a
@@ -548,6 +745,12 @@ impl<V: Venue> Engine<V> {
             Ok(()) => {
                 if !self.dead_man_ok {
                     info!("dead-man switch working again");
+                    self.alerts.send(
+                        now,
+                        Level::Info,
+                        "dead_man_ok",
+                        "Dead-man switch (scheduleCancel) working again.",
+                    );
                 }
                 self.dead_man_ok = true;
             }
@@ -555,6 +758,14 @@ impl<V: Venue> Engine<V> {
                 if self.dead_man_ok {
                     warn!(error = %e, "dead-man switch (scheduleCancel) failed; orders will NOT auto-cancel if the engine dies");
                     self.audit.log(now, "dead_man_error", json!({"error": e.to_string()}));
+                    self.alerts.send(
+                        now,
+                        Level::Warn,
+                        "dead_man",
+                        &format!(
+                            "Dead-man switch (scheduleCancel) failed: {e}. If the engine dies now, its orders stay on the book."
+                        ),
+                    );
                 }
                 self.dead_man_ok = false;
             }
@@ -603,14 +814,41 @@ impl<V: Venue> Engine<V> {
                         "our orders are still open after shutdown cancels; leaving the dead-man switch armed so the exchange cancels them"
                     );
                     self.audit.log(now, "shutdown_orders_left", json!({"orders": ours}));
+                    self.alerts.send(
+                        now,
+                        Level::Critical,
+                        "shutdown_orders",
+                        &format!(
+                            "{ours} order(s) still open after the shutdown cancels. The dead-man switch stays armed and cancels them within {} s.",
+                            self.timing.dead_man_secs
+                        ),
+                    );
                 }
             }
             Err(e) => {
                 error!(error = %e, "cannot confirm orders are gone; leaving the dead-man switch armed");
+                self.alerts.send(
+                    now,
+                    Level::Critical,
+                    "shutdown_orders",
+                    &format!(
+                        "Cannot confirm our orders are gone ({e}). The dead-man switch stays armed and cancels all orders within {} s.",
+                        self.timing.dead_man_secs
+                    ),
+                );
             }
         }
         let status = self.status(now);
         info!(%status, "engine stopped (positions are kept)");
+        let positions: Vec<String> =
+            self.markets.iter().map(|m| format!("{} {}", m.coin(), self.oms.effective_position(m.coin()))).collect();
+        let equity = self.equity.map_or("unknown".into(), |e| e.round_dp(2).to_string());
+        self.alerts.send(
+            now,
+            Level::Info,
+            "stop",
+            &format!("Engine stopped; positions are kept: {}. Equity {equity} USD.", positions.join(", ")),
+        );
         self.audit.log(now, "stop", status);
     }
 

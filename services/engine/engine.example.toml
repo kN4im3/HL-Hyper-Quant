@@ -44,6 +44,8 @@ max_gross_notional = 500
 max_price_deviation_bps = 100
 max_quote_age_ms = 10000
 max_orders_per_minute = 30
+# Kill switch. Deposits, withdrawals and transfers are not counted as profit or loss; a breach
+# must show in two reconciles in a row (timing.reconcile_secs apart).
 max_daily_loss_pct = 3
 max_drawdown_pct = 10
 # Refuse to open/grow a position whose side pays more than this funding (annualized %).
@@ -72,3 +74,10 @@ bar_delay_ms = 3000
 reject_backoff_ms = 30000
 # Closed bars replayed through the strategy at startup, so a restart resumes its direction (≤ 5000).
 history_bars = 1000
+
+[alerts]
+# Telegram alerts: kill switch, failures, transfers, start/stop. Needs HL_TELEGRAM_BOT_TOKEN and
+# HL_TELEGRAM_CHAT_ID (see .env.example); the engine refuses to start if they are missing.
+telegram = false
+# The same alert at most this often (repeats in between are counted in the next one).
+min_interval_secs = 300

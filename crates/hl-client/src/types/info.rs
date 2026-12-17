@@ -282,10 +282,75 @@ pub struct Candle {
     pub trades: u64,
 }
 
+/// One entry of `userNonFundingLedgerUpdates`: money moving in or out of the account other
+/// than trading and funding (deposits, withdrawals, transfers, vaults, liquidations, …).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedgerUpdate {
+    pub time: u64,
+    pub hash: String,
+    pub delta: LedgerDelta,
+}
+
+/// The fields of every delta type in one struct: which ones are set depends on `kind`. Types
+/// this crate does not know still parse, with `kind` naming them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LedgerDelta {
+    /// `deposit`, `withdraw`, `internalTransfer`, `subAccountTransfer`, `accountClassTransfer`,
+    /// `send`, `spotTransfer`, `vaultDeposit`, `vaultWithdraw`, `liquidation`, …
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub usdc: Option<Decimal>,
+    #[serde(default)]
+    pub fee: Option<Decimal>,
+    /// `accountClassTransfer`: true for spot → perp.
+    #[serde(default)]
+    pub to_perp: Option<bool>,
+    /// Sender (transfers) or withdrawing user (`vaultWithdraw`).
+    #[serde(default)]
+    pub user: Option<Address>,
+    #[serde(default)]
+    pub destination: Option<Address>,
+    /// `send`: `""` is the default perp DEX, `"spot"` the spot balance, else a HIP-3 DEX.
+    #[serde(default)]
+    pub source_dex: Option<String>,
+    #[serde(default)]
+    pub destination_dex: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    /// `send`, `spotTransfer`: USD value of `amount`.
+    #[serde(default)]
+    pub usdc_value: Option<Decimal>,
+    #[serde(default)]
+    pub vault: Option<Address>,
+    #[serde(default)]
+    pub requested_usd: Option<Decimal>,
+    #[serde(default)]
+    pub net_withdrawn_usd: Option<Decimal>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parses_ledger_updates_including_unknown_types() {
+        let raw = json!([
+            {"time": 1, "hash": "0x01", "delta": {"type": "deposit", "usdc": "500.5"}},
+            {"time": 2, "hash": "0x02", "delta": {"type": "send", "user": "0x00000000000000000000000000000000000000aa",
+                "destination": "0x00000000000000000000000000000000000000bb", "sourceDex": "", "destinationDex": "xyz",
+                "token": "USDC", "amount": "10", "usdcValue": "10.0", "fee": "0.0", "nativeTokenFee": "0.0", "nonce": 7,
+                "feeToken": ""}},
+            {"time": 3, "hash": "0x03", "delta": {"type": "somethingNew", "amount": "1"}}
+        ]);
+        let u: Vec<LedgerUpdate> = serde_json::from_value(raw).unwrap();
+        assert_eq!(u[0].delta.usdc, Some(Decimal::new(5005, 1)));
+        assert_eq!(u[1].delta.destination_dex.as_deref(), Some("xyz"));
+        assert_eq!(u[1].delta.usdc_value, Some(Decimal::from(10)));
+        assert_eq!(u[2].delta.kind, "somethingNew");
+    }
 
     #[test]
     fn parses_meta_and_ctx() {

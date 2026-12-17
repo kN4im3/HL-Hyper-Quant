@@ -11,7 +11,8 @@ use crate::error::{Error, Result};
 use crate::network::Network;
 use crate::primitives::{Address, Cloid};
 use crate::types::info::{
-    Candle, ClearinghouseState, Fill, FundingRecord, L2Book, Meta, MetaAndAssetCtxs, OpenOrder, PerpDex, SpotMeta,
+    Candle, ClearinghouseState, Fill, FundingRecord, L2Book, LedgerUpdate, Meta, MetaAndAssetCtxs, OpenOrder, PerpDex,
+    SpotMeta,
 };
 
 pub(crate) fn default_http_client() -> Result<reqwest::Client> {
@@ -114,6 +115,17 @@ impl InfoClient {
 
     pub async fn user_fills_by_time(&self, user: Address, start_ms: u64, end_ms: Option<u64>) -> Result<Vec<Fill>> {
         let mut body = json!({"type": "userFillsByTime", "user": user, "startTime": start_ms});
+        if let Some(end) = end_ms {
+            body["endTime"] = end.into();
+        }
+        self.request(&body).await
+    }
+
+    /// Deposits, withdrawals, transfers and other non-trading balance changes in
+    /// `[start_ms, end_ms]`, oldest first. A response holds at most 2000 entries: page by asking
+    /// again from the last entry's time.
+    pub async fn ledger_updates(&self, user: Address, start_ms: u64, end_ms: Option<u64>) -> Result<Vec<LedgerUpdate>> {
+        let mut body = json!({"type": "userNonFundingLedgerUpdates", "user": user, "startTime": start_ms});
         if let Some(end) = end_ms {
             body["endTime"] = end.into();
         }

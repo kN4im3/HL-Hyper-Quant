@@ -7,6 +7,8 @@ use hl_client::Network;
 use hl_oms::executor::ExecConfig;
 use hl_oms::risk::RiskConfig;
 use hl_strategy::{Donchian, DonchianConfig, Strategy};
+
+pub use crate::alert::AlertConfig;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
@@ -56,6 +58,8 @@ pub struct Config {
     pub paper: PaperConfig,
     #[serde(default)]
     pub timing: Timing,
+    #[serde(default)]
+    pub alerts: AlertConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]

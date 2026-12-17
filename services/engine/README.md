@@ -38,6 +38,7 @@ BBO / 资金费（WebSocket）────────────────�
 cp services/engine/engine.example.toml engine.toml   # engine.toml 已在 .gitignore
 cargo run --release -p hl-engine -- check -c engine.toml
 cargo run --release -p hl-engine -- run -c engine.toml            # 按配置的 mode 运行
+cargo run --release -p hl-engine -- alert-test                    # 给 Telegram 发一条测试告警
 cargo run --release -p hl-engine -- backtest --coin BTC --interval 4h --days 365
 cargo run --release -p hl-engine -- backtest --coin xyz:NVDA --interval 1h --days 180 --trades
 ```
@@ -61,14 +62,29 @@ cargo run --release -p hl-engine -- backtest --coin xyz:NVDA --interval 1h --day
 
 - `Ctrl-C` / `SIGTERM`：撤掉本引擎所有挂单、清除死人开关后退出，**持仓保留**（下次启动会接管）。
 - 熔断（日亏损、回撤，或在 `state_dir` 下创建 `KILL` 文件）：不再开新仓，按 `kill_policy` 处理：`flatten` 用 reduce-only 单平掉所有持仓，`cancel_only` 只撤单、此后不再下任何单（撤单途中成交的部分也保留，不会反向平掉）。熔断后需要人工重启才恢复。
+- 亏损按「权益 − 启动以来的净转入」算：每次对账都读交易所的出入金流水（`userNonFundingLedgerUpdates`），入金、提币、划转（现货 ↔ 合约、HIP-3 DEX 之间、子账户、转账、vault 存取）都不算盈亏。提走一部分资金后，百分比按剩下的资金算。强平算亏损。
+- 权益和流水是分开读的，可能差一轮（流水已到、余额还没变，或反过来），所以**连续两次对账都超限**才熔断（默认对账间隔 30 秒），峰值也只按连续两次都达到的水平更新。代价是真实亏损的熔断晚一轮。
+- 流水读不到时这一轮不判断亏损（否则一笔不知道的提币会被当成亏损而误平仓），连续 3 轮读不到账户会告警。遇到不认识的流水类型（例如 vault 分润）会告警，它造成的余额变化会被当成盈亏。权益只算合约账户（主 DEX 加配置里的 HIP-3 DEX）的 account value；如果账户开了「统一账户」让现货余额直接当保证金，现货侧的变化不在这个口径里。
 
 ```bash
 touch var/engine/KILL     # 紧急停止开新仓并平仓
 ```
 
+### 告警（Telegram）
+
+在 `engine.toml` 里设 `[alerts] telegram = true`，`.env` 里填 `HL_TELEGRAM_BOT_TOKEN` 和 `HL_TELEGRAM_CHAT_ID`（获取方法见 `.env.example`），先用 `alert-test` 命令确认能收到。
+
+| 级别 | 什么时候 |
+|---|---|
+| 🚨 | 熔断触发；引擎因错误退出（包括启动失败）；关停后仍有挂单没撤掉 |
+| ⚠️ | 风控拒单、交易所拒单（post-only 正常被拒除外）、下单 / 撤单请求失败；对账接管了交易所的持仓、发现未知挂单或挂单消失；死人开关续期失败；连续 3 轮读不到账户；行情 WebSocket 断开超过 60 秒；不认识的流水类型 |
+| ℹ️ | 启动、停止；检测到出入金；上述故障恢复 |
+
+同一种告警（同一类型、同一币种）`min_interval_secs`（默认 300 秒）内只发一次，期间重复的次数附在下一条里；🚨 不受限制。发送失败会重试（含 Telegram 的限流等待），bot token 不会出现在日志里。没开告警时 live 模式启动会提示。
+
 ## 审计日志
 
-`state_dir/audit.jsonl`，每行一个事件，崩溃也不丢：`start`、`bar`、`target`、`place`、`place_result`、`cancel`、`cancel_result`、`order_update`、`fill`、`risk_reject`、`reconcile`（仅在发现差异时）、`kill`、`stop`。
+`state_dir/audit.jsonl`，每行一个事件，崩溃也不丢：`start`、`bar`、`target`、`place`、`place_result`、`cancel`、`cancel_result`、`order_update`、`fill`、`risk_reject`、`reconcile`（仅在发现差异时）、`transfer`、`kill`、`stop`。
 
 ```bash
 grep '"kind":"fill"' var/engine/audit.jsonl | jq -c '{ts, coin, side, px, sz, fee, crossed}'

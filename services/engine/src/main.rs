@@ -7,6 +7,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use hl_client::nonce::now_ms;
 use hl_client::{InfoClient, Network};
+use hl_engine::alert::Telegram;
 use hl_engine::config::Config;
 use hl_engine::data::{fetch_bars, fetch_funding};
 use hl_engine::runner::{RunOptions, run};
@@ -34,6 +35,8 @@ enum Cmd {
         #[arg(long)]
         duration_secs: Option<u64>,
     },
+    /// Send a test message to the Telegram chat in HL_TELEGRAM_BOT_TOKEN / HL_TELEGRAM_CHAT_ID.
+    AlertTest,
     /// Check a config file and print what it resolves to.
     Check {
         #[arg(long, short, default_value = "engine.toml")]
@@ -85,6 +88,15 @@ async fn main() -> Result<()> {
         Cmd::Run { config, confirm_mainnet, duration_secs } => {
             let cfg = Config::load(&config)?;
             run(cfg, RunOptions { confirm_mainnet, duration: duration_secs.map(Duration::from_secs) }).await
+        }
+        Cmd::AlertTest => {
+            let tg = Telegram::from_env()?;
+            let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?;
+            tg.send(&http, "✅ hl-engine test alert: alerts reach this chat.")
+                .await
+                .map_err(|e| anyhow::anyhow!("sending the test alert failed: {e}"))?;
+            println!("test alert sent");
+            Ok(())
         }
         Cmd::Check { config } => {
             let cfg = Config::load(&config)?;

@@ -23,7 +23,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::exchange::{ExchangeApi, ExchangeEvent};
-use crate::types::{AccountSnapshot, ExchangeOrder, Fill, OrderIntent, OrderUpdate, Quote, Side};
+use crate::types::{AccountSnapshot, ExchangeOrder, Fill, OrderIntent, OrderUpdate, Quote, Side, Transfer};
 
 #[derive(Debug, Clone, Copy)]
 pub struct SimConfig {
@@ -55,6 +55,7 @@ struct State {
     fees: Decimal,
     funding: Decimal,
     scheduled_cancel: Option<u64>,
+    ledger: Vec<Transfer>,
 }
 
 /// Running totals, for reports.
@@ -128,6 +129,21 @@ impl SimExchange {
         let paid = pos * mark * rate;
         st.cash -= paid;
         st.funding += paid;
+    }
+
+    /// Move money in (positive) or out of the account now, as a deposit or withdrawal would.
+    pub fn transfer(&self, amount: Decimal) {
+        let kind = if amount >= Decimal::ZERO { "deposit" } else { "withdraw" };
+        self.ledger_entry(kind, amount, Some(amount));
+    }
+
+    /// A ledger entry of any kind that changes the balance by `cash_change`; `amount` is what
+    /// [`ExchangeApi::transfers`] reports for it (`None`: a kind the engine cannot value).
+    pub fn ledger_entry(&self, kind: &str, cash_change: Decimal, amount: Option<Decimal>) {
+        let mut st = self.lock();
+        st.cash += cash_change;
+        let (time, n) = (st.now, st.ledger.len());
+        st.ledger.push(Transfer { time, id: format!("sim:{n}"), kind: kind.to_owned(), amount });
     }
 
     /// Pending dead-man switch deadline, if armed.
@@ -272,6 +288,11 @@ impl ExchangeApi for SimExchange {
         }
         st.scheduled_cancel = at_ms;
         Ok(())
+    }
+
+    async fn transfers(&self, start_ms: u64, end_ms: u64) -> Result<Vec<Transfer>> {
+        let st = self.lock();
+        Ok(st.ledger.iter().filter(|t| (start_ms..=end_ms).contains(&t.time)).cloned().collect())
     }
 
     async fn snapshot(&self) -> Result<AccountSnapshot> {

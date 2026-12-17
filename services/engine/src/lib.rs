@@ -4,7 +4,9 @@
 //! - [`runner`]: the live loop: WebSocket market data, REST bars, timers, signals.
 //! - [`data`]: historical candles and funding for warmup and backtests.
 //! - [`audit`]: the JSONL audit log.
+//! - [`alert`]: alerts to a person (Telegram).
 
+pub mod alert;
 pub mod audit;
 pub mod config;
 pub mod data;

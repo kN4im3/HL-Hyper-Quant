@@ -14,6 +14,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::{MissedTickBehavior, interval};
 use tracing::{info, warn};
 
+use crate::alert::{self, Alerts, Level};
 use crate::audit::Audit;
 use crate::config::{Config, Mode};
 use crate::data::fetch_bars;
@@ -27,11 +28,35 @@ pub struct RunOptions {
     pub duration: Option<Duration>,
 }
 
+/// The market data WebSocket being down this long is alerted.
+const WS_DOWN_ALERT_MS: u64 = 60_000;
+
 pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
     let network = cfg.network()?;
     if cfg.mode == Mode::Live && network.is_mainnet() && !opts.confirm_mainnet {
         bail!("refusing to trade live on mainnet without --confirm-mainnet");
     }
+    let mode = format!("{:?}", cfg.mode).to_lowercase();
+    let (alerts, sender) = alert::from_config(&cfg.alerts, format!("{} {network} {mode}", cfg.name))?;
+    if !alerts.is_enabled() && cfg.mode == Mode::Live {
+        warn!("alerts are off: a kill switch or failure is only in the log (set alerts.telegram = true)");
+    }
+    let result = run_engine(cfg, opts, alerts.clone()).await;
+    if let Err(e) = &result {
+        alerts.send(now_ms(), Level::Critical, "fatal", &format!("Engine stopped with an error: {e:#}"));
+    }
+    // Let queued alerts go out (the sender stops once every handle is dropped).
+    drop(alerts);
+    if let Some(sender) = sender {
+        if tokio::time::timeout(Duration::from_secs(20), sender).await.is_err() {
+            warn!("gave up waiting for alerts to be delivered");
+        }
+    }
+    result
+}
+
+async fn run_engine(cfg: Config, opts: RunOptions, alerts: Alerts) -> Result<()> {
+    let network = cfg.network()?;
     let info = InfoClient::new(network)?;
     let dexs = cfg.hip3_dexs();
     let dex_refs: Vec<&str> = dexs.iter().map(String::as_str).collect();
@@ -60,6 +85,7 @@ pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
                 taker_fee: p.taker_fee,
             });
             let mut engine = Engine::new(&cfg, sim, markets, audit, now);
+            engine.set_alerts(alerts);
             engine.add_asset_ids(universe.iter().map(|a| (a.coin.clone(), a.asset)));
             run_loop(&cfg, network, info, engine, Some(rx), None, &opts).await
         }
@@ -89,6 +115,7 @@ pub async fn run(cfg: Config, opts: RunOptions) -> Result<()> {
             perp_dexs.extend(dexs);
             let hl = HlExchange { exchange, info: InfoClient::new(network)?, user, dexs: perp_dexs };
             let mut engine = Engine::new(&cfg, hl, markets, audit, now);
+            engine.set_alerts(alerts);
             engine.add_asset_ids(universe.iter().map(|a| (a.coin.clone(), a.asset)));
             run_loop(&cfg, network, info, engine, None, Some(user), &opts).await
         }
@@ -196,6 +223,8 @@ async fn run_loop<V: Venue>(
     tokio::pin!(stop_at);
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
+    // Since when the market data WebSocket is down, and whether that was alerted.
+    let mut ws_down: Option<(u64, String, bool)> = None;
 
     loop {
         tokio::select! {
@@ -205,8 +234,17 @@ async fn run_loop<V: Venue>(
                 let Some(ev) = ev else { warn!("websocket task ended"); break };
                 match ev {
                     WsEvent::Message { msg, recv_ms } => on_ws_message(&mut engine, &msg, recv_ms, started_at),
-                    WsEvent::Connected => info!("websocket connected"),
-                    WsEvent::Disconnected { reason } => warn!(%reason, "websocket disconnected; reconnecting"),
+                    WsEvent::Connected => {
+                        info!("websocket connected");
+                        if let Some((since, _, true)) = ws_down.take() {
+                            let secs = now_ms().saturating_sub(since) / 1000;
+                            engine.alerts().send(now_ms(), Level::Info, "ws_up", &format!("Market data WebSocket back after {secs} s."));
+                        }
+                    }
+                    WsEvent::Disconnected { reason } => {
+                        warn!(%reason, "websocket disconnected; reconnecting");
+                        ws_down.get_or_insert((now_ms(), reason, false));
+                    }
                 }
             }
             ev = recv_opt(&mut sim_rx) => {
@@ -217,6 +255,15 @@ async fn run_loop<V: Venue>(
             }
             _ = tick.tick() => {
                 let now = now_ms();
+                if let Some((since, reason, alerted @ false)) = &mut ws_down {
+                    if now.saturating_sub(*since) >= WS_DOWN_ALERT_MS {
+                        *alerted = true;
+                        engine.alerts().send(now, Level::Warn, "ws_down", &format!(
+                            "Market data WebSocket down for {} s ({reason}); still reconnecting. No fresh quotes or fills meanwhile.",
+                            WS_DOWN_ALERT_MS / 1000
+                        ));
+                    }
+                }
                 engine.check_kill_file(&kill_file, now);
                 for coin in engine.stale_quotes(now, cfg.risk.max_quote_age_ms / 2) {
                     refresh_quote(&info, &mut engine, &coin).await;

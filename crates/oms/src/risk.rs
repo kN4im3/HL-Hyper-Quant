@@ -4,6 +4,13 @@
 //! [`RiskEngine::on_account`] after each reconciliation; breaching the daily-loss or drawdown
 //! limit trips the kill switch, which stays tripped until the engine is restarted by a person.
 //! While tripped, only reduce-only orders pass (so positions can still be flattened).
+//!
+//! Losses are measured on equity minus the money moved in and out since start
+//! ([`RiskEngine::on_transfer`]), so a withdrawal is not a loss and a deposit not a gain. Equity
+//! and the transfer ledger are read separately and can disagree for one reading (a transfer
+//! seen in one but not yet in the other), so a reading must be confirmed by the next one: the
+//! kill switch trips only when two readings in a row breach a limit, and the peak only rises to
+//! a level two readings in a row reached.
 
 use std::collections::VecDeque;
 
@@ -33,9 +40,11 @@ pub struct RiskConfig {
     pub max_quote_age_ms: u64,
     #[serde(default = "d_rate")]
     pub max_orders_per_minute: u32,
-    /// Kill switch when equity falls this many percent below the UTC day's opening equity.
+    /// Kill switch when equity falls this many percent below the UTC day's opening equity
+    /// (adjusted for deposits and withdrawals since).
     pub max_daily_loss_pct: Decimal,
-    /// Kill switch when equity falls this many percent below its peak since start.
+    /// Kill switch when equity falls this many percent below its peak since start (adjusted
+    /// for deposits and withdrawals since).
     pub max_drawdown_pct: Decimal,
     /// Refuse to open or grow a position that *pays* funding above this annualized rate (percent).
     #[serde(default)]
@@ -102,8 +111,12 @@ pub struct RiskEngine {
     sent: VecDeque<u64>,
     kill: Option<KillState>,
     day: Option<u64>,
-    day_open_equity: Decimal,
-    peak_equity: Decimal,
+    /// Net money moved in since start (deposits positive).
+    transfers: Decimal,
+    /// The baselines and readings below are in "trading equity": equity minus `transfers`.
+    day_open: Decimal,
+    peak: Decimal,
+    last: Option<Decimal>,
 }
 
 impl RiskEngine {
@@ -113,8 +126,10 @@ impl RiskEngine {
             sent: VecDeque::new(),
             kill: None,
             day: None,
-            day_open_equity: Decimal::ZERO,
-            peak_equity: Decimal::ZERO,
+            transfers: Decimal::ZERO,
+            day_open: Decimal::ZERO,
+            peak: Decimal::ZERO,
+            last: None,
         }
     }
 
@@ -195,19 +210,41 @@ impl RiskEngine {
         Ok(())
     }
 
+    /// Money moved into (positive) or out of the account, not by trading. Feed each transfer
+    /// once, before the first [`Self::on_account`] whose equity may include it.
+    pub fn on_transfer(&mut self, amount: Decimal) {
+        self.transfers += amount;
+    }
+
+    /// Net money moved in since start.
+    pub fn transfers(&self) -> Decimal {
+        self.transfers
+    }
+
     /// Feed account equity. Returns the kill reason if this call tripped the kill switch.
     pub fn on_account(&mut self, equity: Decimal, now: u64) -> Option<String> {
+        let trading = equity - self.transfers;
+        let prev = self.last.replace(trading).unwrap_or(trading);
+        // What this reading and the one before agree on: at least `high`, at most `low` lost.
+        let (high, low) = (prev.min(trading), prev.max(trading));
         let day = now / DAY_MS;
         if self.day != Some(day) {
             self.day = Some(day);
-            self.day_open_equity = equity;
+            self.day_open = high;
         }
-        self.peak_equity = self.peak_equity.max(equity);
+        self.peak = self.peak.max(high);
+        // A loss as a share of the baseline moved by the transfers since: withdrawing half the
+        // account halves the capital a percentage limit applies to.
         let pct_below = |base: Decimal| {
-            if base > Decimal::ZERO { (base - equity) / base * Decimal::ONE_HUNDRED } else { Decimal::ZERO }
+            let capital = base + self.transfers;
+            if capital > Decimal::ZERO && base > low {
+                (base - low) / capital * Decimal::ONE_HUNDRED
+            } else {
+                Decimal::ZERO
+            }
         };
-        let daily = pct_below(self.day_open_equity);
-        let dd = pct_below(self.peak_equity);
+        let daily = pct_below(self.day_open);
+        let dd = pct_below(self.peak);
         let reason = if daily > self.cfg.max_daily_loss_pct {
             Some(format!("daily loss {}% > {}%", daily.round_dp(2), self.cfg.max_daily_loss_pct))
         } else if dd > self.cfg.max_drawdown_pct {
@@ -336,9 +373,10 @@ mod tests {
         let day = 20_000 * 86_400_000;
         assert_eq!(r.on_account(dec!(10000), day), None);
         assert_eq!(r.on_account(dec!(9800), day + 1), None);
-        let reason = r.on_account(dec!(9690), day + 2).unwrap();
-        assert!(reason.contains("daily loss"));
-        assert_eq!(r.on_account(dec!(9000), day + 3), None, "reported once");
+        assert_eq!(r.on_account(dec!(9690), day + 2), None, "−3.1% needs a second reading");
+        let reason = r.on_account(dec!(9650), day + 3).unwrap();
+        assert!(reason.contains("daily loss 3.10%"), "{reason}");
+        assert_eq!(r.on_account(dec!(9000), day + 4), None, "reported once");
 
         let c = OrderCheck {
             now: day + 4,
@@ -356,9 +394,82 @@ mod tests {
         let mut r = RiskEngine::new(cfg());
         let d0 = 20_000 * 86_400_000;
         r.on_account(dec!(10000), d0);
-        r.on_account(dec!(9750), d0 + 1); // −2.5% today
+        r.on_account(dec!(10000), d0 + 1);
+        r.on_account(dec!(9750), d0 + 2); // −2.5% today
+        r.on_account(dec!(9750), d0 + 3);
         // Next day: day open resets to 9750, so −2% today is fine, but peak 10000 → −4% overall.
-        assert_eq!(r.on_account(dec!(9555), d0 + 86_400_000), None);
-        assert!(r.on_account(dec!(8990), d0 + 86_400_001).is_some(), "drawdown > 10% from peak or daily > 3%");
+        let day = 86_400_000;
+        assert_eq!(r.on_account(dec!(9555), d0 + day), None);
+        assert_eq!(r.on_account(dec!(9555), d0 + day + 1), None);
+        // Under 3% a day, but the losses add up: peak 10000 → 8990 = −10.1%.
+        for (n, eq) in [(2, dec!(9300)), (3, dec!(9050)), (4, dec!(8990))] {
+            assert_eq!(r.on_account(eq, d0 + n * day), None);
+            if n < 4 {
+                assert_eq!(r.on_account(eq, d0 + n * day + 1), None);
+            }
+        }
+        let reason = r.on_account(dec!(8990), d0 + 4 * day + 1).unwrap();
+        assert!(reason.contains("drawdown 10.10%"), "{reason}");
+    }
+
+    #[test]
+    fn withdrawals_and_deposits_are_not_losses_or_gains() {
+        let mut r = RiskEngine::new(cfg());
+        let d0 = 20_000 * 86_400_000;
+        r.on_account(dec!(10000), d0);
+        // Withdraw 5000: equity halves, nothing lost.
+        r.on_transfer(dec!(-5000));
+        for t in 1..4 {
+            assert_eq!(r.on_account(dec!(5000), d0 + t), None);
+        }
+        // A 3% daily limit now applies to the 5000 left: −160 = −3.2%.
+        assert_eq!(r.on_account(dec!(4840), d0 + 4), None);
+        assert!(r.on_account(dec!(4840), d0 + 5).unwrap().contains("daily loss 3.2"));
+
+        // A deposit does not raise the peak: losing it back later is not a drawdown either.
+        let mut r = RiskEngine::new(cfg());
+        r.on_account(dec!(10000), d0);
+        r.on_transfer(dec!(10000));
+        r.on_account(dec!(20000), d0 + 1);
+        r.on_account(dec!(20000), d0 + 2);
+        r.on_transfer(dec!(-10000));
+        r.on_account(dec!(10000), d0 + 3);
+        assert_eq!(r.on_account(dec!(10000), d0 + 4), None);
+        assert_eq!(r.transfers(), dec!(0));
+    }
+
+    #[test]
+    fn a_transfer_seen_one_reading_early_or_late_never_trips_the_switch() {
+        let d0 = 20_000 * 86_400_000;
+        // Withdrawal of 5000 that equity shows one reading before the ledger does.
+        let mut r = RiskEngine::new(cfg());
+        r.on_account(dec!(10000), d0);
+        r.on_account(dec!(10000), d0 + 1);
+        assert_eq!(r.on_account(dec!(5000), d0 + 2), None, "looks like −50% for one reading");
+        r.on_transfer(dec!(-5000));
+        assert_eq!(r.on_account(dec!(5000), d0 + 3), None);
+        assert_eq!(r.on_account(dec!(5000), d0 + 4), None);
+
+        // The ledger shows it one reading before equity does: looks like +50% for one reading,
+        // which must not raise the peak (equity then "falls" to where it was).
+        let mut r = RiskEngine::new(cfg());
+        r.on_account(dec!(10000), d0);
+        r.on_account(dec!(10000), d0 + 1);
+        r.on_transfer(dec!(-5000));
+        assert_eq!(r.on_account(dec!(10000), d0 + 2), None);
+        for t in 3..6 {
+            assert_eq!(r.on_account(dec!(5000), d0 + t), None);
+        }
+
+        // Same for a deposit seen early in the ledger: one reading looks like a loss.
+        let mut r = RiskEngine::new(cfg());
+        r.on_account(dec!(10000), d0);
+        r.on_account(dec!(10000), d0 + 1);
+        r.on_transfer(dec!(5000));
+        assert_eq!(r.on_account(dec!(10000), d0 + 2), None, "looks like −50% for one reading");
+        assert_eq!(r.on_account(dec!(15000), d0 + 3), None);
+        // A real loss after that is still caught (−3.3% of 15000, two readings).
+        assert_eq!(r.on_account(dec!(14500), d0 + 4), None);
+        assert!(r.on_account(dec!(14500), d0 + 5).is_some());
     }
 }

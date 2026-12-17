@@ -16,6 +16,7 @@
 | **P1** `crates/strategy`：策略接口 + 唐奇安通道 + 回测器（含手续费、滑点、资金费） | ✅ |
 | **P1** `crates/oms`：订单状态机、持仓、对账、风控、执行器（post-only → 超时 IOC）、模拟撮合 | ✅ |
 | **P1** `services/engine`：paper / live 引擎、死人开关、熔断、审计日志、回测命令 | ✅ 见 [services/engine/README.md](services/engine/README.md) |
+| 熔断剔除出入金（读交易所流水）、Telegram 告警 | ✅ |
 | 主网行情 paper 实跑（BTC + xyz:NVDA，全链路、对账无差异） | ✅ |
 | 测试网完整下单流程（需要你的测试网账户） | ⏳ |
 

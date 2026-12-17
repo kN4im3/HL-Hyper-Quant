@@ -587,6 +587,7 @@ dependencies = [
  "hl-client",
  "hl-oms",
  "hl-strategy",
+ "reqwest",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

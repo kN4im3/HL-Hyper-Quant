@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used)]
 
 use hl_client::{AssetInfo, AssetKind};
+use hl_engine::alert::Alerts;
 use hl_engine::audit::Audit;
 use hl_engine::config::Config;
 use hl_engine::engine::Engine;
@@ -228,8 +229,11 @@ async fn kill_switch_flattens_and_blocks_new_risk() {
     assert_eq!(h.position(), dec!(9.0909));
     h.engine.reconcile(h.now).await;
 
-    // Crash: 9.09 BTC × −40 ≈ −$364 = −3.6% of equity in a day → kill.
+    // Crash: 9.09 BTC × −40 ≈ −$364 = −3.6% of equity in a day → kill once the next reading
+    // confirms it.
     h.quote(dec!(69.9), dec!(70.1));
+    h.engine.reconcile(h.now).await;
+    assert!(h.engine.risk.killed().is_none(), "one reading is not enough");
     h.engine.reconcile(h.now).await;
     assert!(h.engine.risk.killed().is_some());
     assert_eq!(h.engine.exec.target("BTC"), Some(dec!(0)));
@@ -311,6 +315,9 @@ impl ExchangeApi for CancelsFail {
     }
     async fn snapshot(&self) -> hl_client::Result<hl_oms::AccountSnapshot> {
         self.0.snapshot().await
+    }
+    async fn transfers(&self, start_ms: u64, end_ms: u64) -> hl_client::Result<Vec<hl_oms::Transfer>> {
+        self.0.transfers(start_ms, end_ms).await
     }
 }
 
@@ -522,6 +529,9 @@ impl ExchangeApi for Marks {
         }
         Ok(snap)
     }
+    async fn transfers(&self, start_ms: u64, end_ms: u64) -> hl_client::Result<Vec<hl_oms::Transfer>> {
+        self.sim.transfers(start_ms, end_ms).await
+    }
 }
 
 impl hl_engine::engine::Venue for Marks {
@@ -585,6 +595,9 @@ impl ExchangeApi for CancelsIgnored {
     }
     async fn snapshot(&self) -> hl_client::Result<hl_oms::AccountSnapshot> {
         self.0.snapshot().await
+    }
+    async fn transfers(&self, start_ms: u64, end_ms: u64) -> hl_client::Result<Vec<hl_oms::Transfer>> {
+        self.0.transfers(start_ms, end_ms).await
     }
 }
 
@@ -782,4 +795,143 @@ async fn enter_mid_trend_follows_the_replayed_direction_at_once() {
     h.engine.start(h.now).await.unwrap();
     h.tick(1000).await;
     assert_eq!(h.working().len(), 1, "enters the running trend");
+}
+
+fn alerts_of(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+#[tokio::test]
+async fn a_withdrawal_is_not_a_loss_but_a_real_loss_after_it_still_trips_the_switch() {
+    let mut h = Harness::new();
+    let (alerts, mut rx) = Alerts::new("test", 0);
+    h.engine.set_alerts(alerts);
+    for i in 0..6 {
+        h.bar(i, dec!(100));
+    }
+    h.quote(dec!(109.9), dec!(110.1));
+    h.engine.start(h.now).await.unwrap();
+    h.tick(1000).await;
+
+    // Half the account is withdrawn: equity −50%, nothing lost.
+    h.engine.venue.transfer(dec!(-5000));
+    // Reads ending at the very millisecond of the withdrawal: the next window starts there
+    // again, and must not count it twice.
+    h.engine.reconcile(h.now).await;
+    h.engine.reconcile(h.now).await;
+    assert_eq!(h.engine.risk.transfers(), dec!(-5000));
+    for _ in 0..3 {
+        h.tick(1000).await;
+        h.engine.reconcile(h.now).await;
+    }
+    assert!(h.engine.risk.killed().is_none(), "{:?}", h.engine.risk.killed());
+    let sent = alerts_of(&mut rx);
+    assert!(sent.iter().any(|a| a.contains("withdraw -5000 USD seen")), "{sent:?}");
+
+    // Then a real loss: 9.09 BTC × −40 ≈ −$364, now −7% of the 5000 left.
+    h.bar(6, dec!(110));
+    h.tick(1000).await;
+    h.quote(dec!(109.5), dec!(109.8));
+    assert_eq!(h.position(), dec!(9.0909));
+    h.engine.reconcile(h.now).await;
+    h.quote(dec!(69.9), dec!(70.1));
+    h.engine.reconcile(h.now).await;
+    h.engine.reconcile(h.now).await;
+    let reason = &h.engine.risk.killed().expect("killed").reason;
+    assert!(reason.contains("daily loss 7."), "{reason}");
+    let sent = alerts_of(&mut rx);
+    assert!(sent.iter().any(|a| a.starts_with("🚨") && a.contains("KILL SWITCH")), "{sent:?}");
+}
+
+#[tokio::test]
+async fn a_ledger_entry_the_engine_cannot_value_is_alerted() {
+    let mut h = Harness::new();
+    let (alerts, mut rx) = Alerts::new("test", 0);
+    h.engine.set_alerts(alerts);
+    h.quote(dec!(99.9), dec!(100.1));
+    h.engine.start(h.now).await.unwrap();
+    h.tick(1000).await;
+    h.engine.venue.ledger_entry("somethingNew", dec!(-100), None);
+    h.tick(1000).await;
+    h.engine.reconcile(h.now).await;
+    h.engine.reconcile(h.now).await;
+    let sent = alerts_of(&mut rx);
+    assert!(sent.iter().any(|a| a.starts_with("⚠️") && a.contains("somethingNew")), "{sent:?}");
+    // Counted as a 1% loss: under the limit.
+    assert!(h.engine.risk.killed().is_none());
+}
+
+/// A venue whose transfer ledger can be switched off.
+struct LedgerDown {
+    sim: SimExchange,
+    down: std::sync::atomic::AtomicBool,
+}
+
+impl ExchangeApi for LedgerDown {
+    async fn place(
+        &self,
+        orders: &[(hl_client::Cloid, hl_oms::OrderIntent)],
+    ) -> hl_client::Result<Vec<hl_client::types::exchange::ActionStatus>> {
+        self.sim.place(orders).await
+    }
+    async fn cancel(
+        &self,
+        cancels: &[(u32, hl_client::Cloid)],
+    ) -> hl_client::Result<Vec<hl_client::types::exchange::ActionStatus>> {
+        self.sim.cancel(cancels).await
+    }
+    async fn schedule_cancel(&self, at_ms: Option<u64>) -> hl_client::Result<()> {
+        self.sim.schedule_cancel(at_ms).await
+    }
+    async fn snapshot(&self) -> hl_client::Result<hl_oms::AccountSnapshot> {
+        self.sim.snapshot().await
+    }
+    async fn transfers(&self, start_ms: u64, end_ms: u64) -> hl_client::Result<Vec<hl_oms::Transfer>> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(hl_client::Error::Api { status: 500, body: "ledger unavailable".into() });
+        }
+        self.sim.transfers(start_ms, end_ms).await
+    }
+}
+
+impl hl_engine::engine::Venue for LedgerDown {
+    fn on_time(&self, now: u64) {
+        self.sim.set_time(now);
+    }
+}
+
+#[tokio::test]
+async fn without_the_ledger_equity_is_not_judged_and_a_withdrawal_then_is_still_not_a_loss() {
+    let venue = LedgerDown { sim: sim(), down: false.into() };
+    let mut engine = engine_with(venue);
+    let (alerts, mut rx) = Alerts::new("test", 0);
+    engine.set_alerts(alerts);
+    let mut now = T0 + 1_000;
+    engine.venue.sim.set_time(now);
+    engine.start(now).await.unwrap();
+
+    engine.venue.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    now += 1_000;
+    engine.venue.sim.set_time(now);
+    engine.venue.sim.transfer(dec!(-5000));
+    for i in 1..=3 {
+        now += 30_000;
+        engine.venue.sim.set_time(now);
+        engine.reconcile(now).await;
+        assert!(engine.risk.killed().is_none(), "round {i}: the withdrawal is not known yet, so equity is not judged");
+    }
+    let sent = alerts_of(&mut rx);
+    assert_eq!(sent.len(), 2, "{sent:?}"); // start, then the third failure
+    assert!(sent[1].contains("Cannot read the account (3 reconciles in a row)"), "{sent:?}");
+
+    engine.venue.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        now += 30_000;
+        engine.venue.sim.set_time(now);
+        engine.reconcile(now).await;
+    }
+    assert!(engine.risk.killed().is_none());
+    let sent = alerts_of(&mut rx);
+    assert!(sent.iter().any(|a| a.contains("withdraw -5000 USD seen")), "{sent:?}");
+    assert!(sent.iter().any(|a| a.contains("Account reads work again")), "{sent:?}");
 }
