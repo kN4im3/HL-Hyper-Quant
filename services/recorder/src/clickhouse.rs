@@ -48,13 +48,14 @@ impl ClickHouse {
 
     /// Run one statement and return the response body.
     pub async fn execute(&self, sql: &str) -> Result<String> {
-        let resp = self.request().body(sql.to_owned()).send().await.context("clickhouse request failed")?;
-        let status = resp.status();
-        let body = resp.text().await?;
-        if !status.is_success() {
-            bail!("clickhouse error {status}: {}", body.trim());
-        }
-        Ok(body)
+        let resp = self
+            .request()
+            .query(&[("wait_end_of_query", "1")])
+            .body(sql.to_owned())
+            .send()
+            .await
+            .context("clickhouse request failed")?;
+        checked_body(resp, "clickhouse statement").await
     }
 
     /// Create the database and tables if missing.
@@ -74,18 +75,39 @@ impl ClickHouse {
         let query = format!("INSERT INTO {}.{} FORMAT JSONEachRow", self.database, table);
         let resp = self
             .request()
-            .query(&[("query", query.as_str()), ("insert_deduplication_token", dedup_token)])
+            .query(&[
+                ("query", query.as_str()),
+                ("insert_deduplication_token", dedup_token),
+                // Hold the status line until the insert has finished, so it reflects the outcome.
+                ("wait_end_of_query", "1"),
+            ])
             .body(rows.join("\n"))
             .send()
             .await
             .context("clickhouse insert request failed")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            bail!("clickhouse insert into {table} failed {status}: {}", body.trim());
-        }
+        checked_body(resp, &format!("clickhouse insert into {table}")).await?;
         Ok(())
     }
+}
+
+/// The whole response body, or an error if the request failed. A 200 alone is not enough:
+/// once ClickHouse has sent the headers, an error later in the query only shows in the body
+/// (see "HTTP response codes caveats" in its docs), and a body cut off midway proves nothing.
+async fn checked_body(resp: reqwest::Response, what: &str) -> Result<String> {
+    let status = resp.status();
+    let exception_code =
+        resp.headers().get("x-clickhouse-exception-code").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    let body = resp.text().await.with_context(|| format!("{what}: reading the response failed"))?;
+    if !status.is_success() {
+        bail!("{what} failed {status}: {}", body.trim());
+    }
+    if let Some(code) = exception_code {
+        bail!("{what} failed with exception code {code}: {}", body.trim());
+    }
+    if body.contains("DB::Exception") || body.contains("__exception__") {
+        bail!("{what} failed after the response started: {}", body.trim());
+    }
+    Ok(body)
 }
 
 /// Split the schema into executable statements (comments stripped, `{db}` substituted).
