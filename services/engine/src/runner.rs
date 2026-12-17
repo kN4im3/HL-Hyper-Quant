@@ -134,6 +134,13 @@ fn next_boundary(now: u64, step: u64, delay: u64) -> u64 {
     (now / step + 1) * step + delay
 }
 
+/// When to first ask for new bars: once the bar after the last one processed has closed. That
+/// can already be past (warmup ran across a bar boundary), so ask at once rather than wait for
+/// the next boundary, which would hold the signal back a whole bar.
+fn first_poll(last_open: Option<u64>, now: u64, iv: u64, delay: u64) -> u64 {
+    last_open.map_or_else(|| next_boundary(now, iv, delay), |l| l + 2 * iv + delay)
+}
+
 async fn refresh_quote<V: Venue>(info: &InfoClient, engine: &mut Engine<V>, coin: &str) {
     if let Some((quote, exch_time)) = book_quote(info, coin).await {
         engine.on_quote(coin, quote, exch_time);
@@ -321,7 +328,7 @@ async fn poll_bars(
     mut last_open: Option<u64>,
     tx: mpsc::Sender<(String, Bar)>,
 ) {
-    let mut due = next_boundary(now_ms(), iv, delay_ms);
+    let mut due = first_poll(last_open, now_ms(), iv, delay_ms);
     loop {
         let wait = due.saturating_sub(now_ms());
         if wait > 0 {
@@ -425,6 +432,19 @@ max_gross_notional = 2000
 max_daily_loss_pct = 3
 max_drawdown_pct = 10
 "#;
+
+    #[test]
+    fn the_first_poll_catches_up_a_bar_that_closed_during_warmup() {
+        const H: u64 = 3_600_000;
+        let t13 = 1_700_002_800_000 / H * H; // a 13:00 boundary
+        // Warmup saw bars up to the one opening at 11:00; it ended at 13:00:01, after the
+        // 12:00 bar closed: fetch it now, not at 14:00.
+        assert_eq!(first_poll(Some(t13 - 2 * H), t13 + 1_000, H, 3_000), t13 + 3_000);
+        // Up to date (last bar 12:00): wait for the 13:00 bar to close.
+        assert_eq!(first_poll(Some(t13 - H), t13 + 1_000, H, 3_000), t13 + H + 3_000);
+        // No history at all: next boundary.
+        assert_eq!(first_poll(None, t13 + 1_000, H, 3_000), t13 + H + 3_000);
+    }
 
     #[test]
     fn a_quote_handled_late_keeps_the_time_it_was_received() {
