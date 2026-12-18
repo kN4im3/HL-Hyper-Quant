@@ -397,7 +397,12 @@ impl<V: Venue> Engine<V> {
             self.cancel_all_working("kill switch (cancel only)", now).await;
             return;
         }
+        // Each market's actions await the exchange: a slow request for one must not make the
+        // next market's quote look fresher than it is. Advance `now` by the time spent.
+        let started = std::time::Instant::now();
+        let tick_start = now;
         for i in 0..self.markets.len() {
+            let now = tick_start + u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX / 2);
             let m = &self.markets[i];
             if m.blocked_until > now {
                 continue;
