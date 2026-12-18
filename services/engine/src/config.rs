@@ -130,6 +130,11 @@ pub struct Timing {
     pub bar_delay_ms: u64,
     /// After a risk rejection, leave the coin alone this long.
     pub reject_backoff_ms: u64,
+    /// A tick stops starting exchange requests once it has run this long; the markets it did
+    /// not reach go first next tick. Each request can take up to the client's 10 s timeout, so
+    /// a tick lasts at most about this plus 10 s, however many markets there are: heartbeats,
+    /// fills and shutdown are never held up for long.
+    pub tick_budget_ms: u64,
     /// Closed bars replayed through each strategy at startup (at least its warmup). A strategy's
     /// direction depends on its last entry or exit, which can lie far back: a long entered weeks
     /// ago and still open must come back as long after a restart, not flat (which would close
@@ -148,6 +153,7 @@ impl Default for Timing {
             reconcile_grace_ms: 15_000,
             bar_delay_ms: 3_000,
             reject_backoff_ms: 30_000,
+            tick_budget_ms: 3_000,
             history_bars: 1_000,
         }
     }
@@ -213,6 +219,9 @@ impl Config {
         }
         if self.timing.dead_man_secs < 10 || self.timing.heartbeat_secs * 2 > self.timing.dead_man_secs {
             bail!("timing: dead_man_secs must be ≥ 10 and at least twice heartbeat_secs");
+        }
+        if self.timing.tick_budget_ms > self.timing.heartbeat_secs * 1000 {
+            bail!("timing: tick_budget_ms must not exceed heartbeat_secs");
         }
         if self.timing.history_bars > 5_000 {
             bail!("timing: history_bars must be ≤ 5000 (the exchange serves only the latest 5000 candles)");

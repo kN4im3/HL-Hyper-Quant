@@ -1012,3 +1012,88 @@ async fn a_slow_request_for_one_market_ages_the_next_markets_quote() {
     assert_eq!(engine.oms.working_orders("BTC").len(), 1);
     assert!(engine.oms.working_orders("ETH").is_empty(), "placed on a quote older than allowed");
 }
+
+/// Every order request takes 300 ms.
+struct SlowRequests(SimExchange);
+
+impl ExchangeApi for SlowRequests {
+    async fn place(
+        &self,
+        orders: &[(hl_client::Cloid, hl_oms::OrderIntent)],
+    ) -> hl_client::Result<Vec<hl_client::types::exchange::ActionStatus>> {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        self.0.place(orders).await
+    }
+    async fn cancel(
+        &self,
+        cancels: &[(u32, hl_client::Cloid)],
+    ) -> hl_client::Result<Vec<hl_client::types::exchange::ActionStatus>> {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        self.0.cancel(cancels).await
+    }
+    async fn schedule_cancel(&self, at_ms: Option<u64>) -> hl_client::Result<()> {
+        self.0.schedule_cancel(at_ms).await
+    }
+    async fn snapshot(&self) -> hl_client::Result<hl_oms::AccountSnapshot> {
+        self.0.snapshot().await
+    }
+    async fn transfers(&self, start_ms: u64, end_ms: u64) -> hl_client::Result<Vec<hl_oms::Transfer>> {
+        self.0.transfers(start_ms, end_ms).await
+    }
+}
+
+impl hl_engine::engine::Venue for SlowRequests {
+    fn on_quote(&self, coin: &str, quote: Quote, exch_time: u64) {
+        self.0.on_quote(coin, quote, exch_time);
+    }
+    fn on_time(&self, now: u64) {
+        self.0.set_time(now);
+    }
+}
+
+#[tokio::test]
+async fn a_tick_stops_sending_once_over_budget_and_the_next_starts_where_it_stopped() {
+    let text = CONFIG
+        .replace("[strategy]", "[[markets]]\ncoin = \"ETH\"\ninterval = \"1h\"\nnotional = 1000\n\n[strategy]")
+        + "\n[timing]\ntick_budget_ms = 100\n";
+    let cfg: Config = toml::from_str(&text).unwrap();
+    assert_eq!(cfg.timing.tick_budget_ms, 100);
+    let asset = |coin: &str, asset: u32| AssetInfo {
+        coin: coin.into(),
+        asset,
+        sz_decimals: 4,
+        max_leverage: 40,
+        only_isolated: false,
+        is_delisted: false,
+        kind: AssetKind::Perp { dex: String::new() },
+    };
+    let mut engine = Engine::new(
+        &cfg,
+        SlowRequests(sim()),
+        vec![(cfg.markets[0].clone(), asset("BTC", 0)), (cfg.markets[1].clone(), asset("ETH", 1))],
+        Audit::null(),
+        T0,
+    );
+    let now = T0 + 1_000;
+    engine.venue.0.set_time(now);
+    for coin in ["BTC", "ETH"] {
+        engine.on_quote(coin, Quote { bid: dec!(99.9), ask: dec!(100.1), recv_ms: now }, now);
+    }
+    engine.start(now).await.unwrap();
+    engine.exec.set_target("BTC", dec!(1), now);
+    engine.exec.set_target("ETH", dec!(1), now);
+    // BTC's order takes 300 ms, past the 100 ms budget: the tick returns without ETH's.
+    engine.tick(now).await;
+    assert_eq!(engine.oms.working_orders("BTC").len(), 1);
+    assert!(engine.oms.working_orders("ETH").is_empty(), "kept sending past the budget");
+    // BTC now wants a (slow) cancel every tick. ETH, left out last time, must go first,
+    // or BTC's request would use up every tick and ETH would never be placed.
+    let later = now + 5_000;
+    engine.venue.0.set_time(later);
+    for coin in ["BTC", "ETH"] {
+        engine.on_quote(coin, Quote { bid: dec!(99.9), ask: dec!(100.1), recv_ms: later }, later);
+    }
+    engine.exec.set_target("BTC", dec!(0), later);
+    engine.tick(later).await;
+    assert_eq!(engine.oms.working_orders("ETH").len(), 1, "the market left out was starved");
+}

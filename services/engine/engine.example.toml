@@ -72,6 +72,8 @@ status_secs = 60
 reconcile_grace_ms = 15000
 bar_delay_ms = 3000
 reject_backoff_ms = 30000
+# A tick stops sending requests after this long; the rest go next tick (keeps heartbeats on time).
+tick_budget_ms = 3000
 # Closed bars replayed through the strategy at startup, so a restart resumes its direction (≤ 5000).
 history_bars = 1000
 

@@ -110,6 +110,8 @@ pub struct Engine<V: Venue> {
     timing: Timing,
     started: bool,
     funding_hour: Option<u64>,
+    /// The market a tick starts at: where the last tick ran out of time, so none is starved.
+    tick_cursor: usize,
     dead_man_ok: bool,
     alerts: Alerts,
     /// Transfers are counted up to this exchange time (the latest snapshot's)…
@@ -164,6 +166,7 @@ impl<V: Venue> Engine<V> {
             timing: cfg.timing,
             started: false,
             funding_hour: None,
+            tick_cursor: 0,
             dead_man_ok: true,
             alerts: Alerts::disabled(),
             ledger_through: 0,
@@ -398,11 +401,21 @@ impl<V: Venue> Engine<V> {
             return;
         }
         // Each market's actions await the exchange: a slow request for one must not make the
-        // next market's quote look fresher than it is. Advance `now` by the time spent.
+        // next market's quote look fresher than it is. Advance `now` by the time spent. Nor may
+        // slow requests hold the run loop (heartbeats, fills, shutdown) for long: past the
+        // budget, stop and leave the remaining markets to go first next tick.
         let started = std::time::Instant::now();
+        let elapsed = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX / 2);
         let tick_start = now;
-        for i in 0..self.markets.len() {
-            let now = tick_start + u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX / 2);
+        let n = self.markets.len();
+        for k in 0..n {
+            let i = (self.tick_cursor + k) % n;
+            let spent = elapsed();
+            if k > 0 && spent >= self.timing.tick_budget_ms {
+                self.tick_cursor = i;
+                return;
+            }
+            let now = tick_start + spent;
             let m = &self.markets[i];
             if m.blocked_until > now {
                 continue;
@@ -432,7 +445,12 @@ impl<V: Venue> Engine<V> {
             .filter(|o| o.status != OrderStatus::PendingCancel)
             .map(|o| (o.cloid, o.intent.asset, o.intent.coin.clone()))
             .collect();
-        for (cloid, asset, coin) in open {
+        // Like `tick`, stay within the budget; the next tick sends the rest.
+        let started = std::time::Instant::now();
+        for (k, (cloid, asset, coin)) in open.into_iter().enumerate() {
+            if k > 0 && started.elapsed().as_millis() >= u128::from(self.timing.tick_budget_ms) {
+                return;
+            }
             self.cancel(cloid, asset, &coin, reason, now).await;
         }
     }
