@@ -1,0 +1,8 @@
+/target
+.env
+*.key
+.venv/
+__pycache__/
+/recorder.toml
+/engine.toml
+/var/

@@ -1,0 +1,2 @@
+# Pinned so the signing vectors are reproducible.
+hyperliquid-python-sdk==0.24.1

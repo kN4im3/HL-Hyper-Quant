@@ -1,0 +1,85 @@
+# hl-engine example config. Copy to engine.toml and edit.
+#
+#   cargo run -p hl-engine -- check -c engine.toml
+#   cargo run -p hl-engine -- run   -c engine.toml
+#
+# Paper mode needs no key: real market data, simulated fills.
+# Live mode reads the AGENT key from HL_SECRET_KEY (never the main wallet key) and the
+# trading account from HL_ACCOUNT_ADDRESS; on mainnet it also needs --confirm-mainnet.
+
+# Tags client order ids. Keep it stable across restarts so the engine recognizes its own
+# orders, and unique per account so two engines never touch each other's orders.
+name = "donchian-1"
+network = "mainnet"            # market data source (and order venue in live mode)
+mode = "paper"                 # paper | live
+state_dir = "var/engine"       # audit.jsonl lives here; create a file named KILL here to stop trading
+kill_policy = "flatten"        # flatten | cancel_only
+# At start, a trend found by replaying history is entered only on the strategy's next signal
+# (a position already held in that direction is kept). true: enter it at once.
+enter_mid_trend = false
+
+[[markets]]
+coin = "BTC"
+interval = "1h"
+notional = 200                 # USD at full exposure; exchange minimum order is $10
+leverage = 3                   # live only
+
+[[markets]]
+coin = "xyz:NVDA"              # HIP-3 US stock perp
+interval = "1h"
+notional = 100
+
+[strategy]
+kind = "donchian"
+entry_period = 20
+exit_period = 10
+allow_short = true
+
+[risk]
+max_order_notional = 300
+max_position_notional = 300
+# Account-wide: positions and resting orders the engine does not manage (manual, other programs,
+# removed markets) count too.
+max_gross_notional = 500
+max_price_deviation_bps = 100
+max_quote_age_ms = 10000
+max_orders_per_minute = 30
+# Kill switch. Deposits, withdrawals and transfers are not counted as profit or loss; a breach
+# must show in two reconciles in a row (timing.reconcile_secs apart).
+max_daily_loss_pct = 3
+max_drawdown_pct = 10
+# Refuse to open/grow a position whose side pays more than this funding (annualized %).
+max_adverse_funding_apr_pct = 100
+
+[exec]
+min_order_notional = 11
+passive_timeout_ms = 60000     # rest post-only this long, then cross with an IOC
+requote_interval_ms = 5000
+min_action_interval_ms = 1000
+max_cross_slippage_bps = 30
+
+[paper]
+initial_equity = 10000
+maker_fee = 0.00015
+taker_fee = 0.00045
+
+[timing]
+tick_ms = 1000
+reconcile_secs = 30
+heartbeat_secs = 20
+dead_man_secs = 90
+status_secs = 60
+reconcile_grace_ms = 15000
+bar_delay_ms = 3000
+reject_backoff_ms = 30000
+# A tick stops sending requests after this long; the rest go next tick (keeps heartbeats on time).
+tick_budget_ms = 3000
+# Closed bars replayed through the strategy at startup, so a restart resumes its direction (≤ 5000).
+history_bars = 1000
+
+[alerts]
+# Telegram alerts: kill switch, failures, transfers, start/stop. Needs HL_TELEGRAM_BOT_TOKEN and
+# HL_TELEGRAM_CHAT_ID (see .env.example); the engine refuses to start if they are missing.
+telegram = false
+# The same alert at most this often (repeats in between are counted in the next one).
+min_interval_secs = 300

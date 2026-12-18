@@ -1,0 +1,36 @@
+[package]
+name = "hl-client"
+description = "Hyperliquid REST / WebSocket client with EIP-712 signing (perps, HIP-3, spot)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+k256.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rmp-serde.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha3.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
+tokio-tungstenite.workspace = true
+hex.workspace = true
+rmp-serde.workspace = true
+rust_decimal_macros.workspace = true
+
+[lints]
+workspace = true

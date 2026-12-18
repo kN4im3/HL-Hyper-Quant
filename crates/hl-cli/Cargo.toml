@@ -1,0 +1,27 @@
+[package]
+name = "hl-cli"
+description = "Command-line tool for Hyperliquid: market scan, order book, account, test orders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hl"
+path = "src/main.rs"
+
+[dependencies]
+hl-client.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+dotenvy.workspace = true
+rand.workspace = true
+rust_decimal.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
